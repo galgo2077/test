@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import glob
+import hashlib
 import json
 import os
 import re
@@ -236,12 +237,34 @@ class TranscriptSummary:
     last_status: str = ""
     last_content: str = ""
     last_model: str = ""
+    truncated: bool = False
+    saw_any_line: bool = False
+    saw_activity: bool = False
+    last_has_content: bool = False
+    last_step_key: str = ""
+    last_restart_key: str = ""
+    last_restart_epoch: float = 0.0
+    restart_active: bool = False
+    size_bytes: int = 0
+    mtime: float = 0.0
 
 
-def inspect_transcript(brain_root: str, cid: str) -> TranscriptSummary:
-    """只掃描輕量 transcript.jsonl 取得最後狀態與最新使用者發言時間，避免載入巨型 transcript_full.jsonl。"""
+def inspect_transcript(
+    brain_root: str,
+    cid: str,
+    *,
+    max_scan_bytes: int = 16 * 1024 * 1024,
+    now_epoch: float = 0.0,
+    max_age_sec: float = 0.0,
+    oversized_backscan_bytes: int = 0,
+    restart_marker: str = "",
+) -> TranscriptSummary:
+    """
+    單一來源掃描輕量 transcript.jsonl 取得尾端狀態、最新使用者發言與選配重啟／活動資訊。
+    絕不載入巨型 transcript_full.jsonl；可選縮小尾端視窗（預設 16 MiB）、max_age_sec 早期略過與有界超大終端行回溯。
+    """
     summary = TranscriptSummary()
-    if not isinstance(cid, str) or not brain_root or not os.path.isdir(brain_root):
+    if not isinstance(cid, str) or not brain_root or max_scan_bytes <= 0 or not os.path.isdir(brain_root):
         return summary
     safe_cid = cid.strip()
     if (
@@ -258,6 +281,68 @@ def inspect_transcript(brain_root: str, cid: str) -> TranscriptSummary:
         or any(ch.isspace() or unicodedata.category(ch) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for ch in safe_cid)
     ):
         return summary
+
+    # 將內部檔案讀取與回溯輔助封裝於函式內，維持頂層 __all__ 與 resume_paused 轉匯契約不變
+    def _hash16(raw: str) -> str:
+        return hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+    def _read_oversized_terminal_event(
+        fd: int,
+        *,
+        file_size: int,
+        tail_start: int,
+        max_backscan: int,
+    ) -> Dict[str, Any]:
+        """對超過 max_scan_bytes 的終端 JSONL 事件執行有界向後搜尋並解析完整 JSON 行；失敗則 fail-closed。"""
+        chunk_size = 65536
+        min_offset = max(0, tail_start - max_backscan)
+        pos = tail_start
+        line_start: Optional[int] = None
+        while pos > min_offset:
+            read_start = max(min_offset, pos - chunk_size)
+            read_len = pos - read_start
+            os.lseek(fd, read_start, os.SEEK_SET)
+            buf = os.read(fd, read_len)
+            if not buf:
+                break
+            idx_nl = buf.rfind(b"\n")
+            if idx_nl != -1:
+                line_start = read_start + idx_nl + 1
+                break
+            pos = read_start
+        if line_start is None and min_offset == 0:
+            line_start = 0
+
+        fallback = {
+            "type": "OVERSIZED_TAIL_EVENT",
+            "status": "TRUNCATED",
+            "step_index": f"oversized:{file_size}",
+            "content": "",
+        }
+        if line_start is None:
+            return fallback
+
+        line_len = file_size - line_start
+        if line_len <= 0 or line_len > max_backscan:
+            return fallback
+
+        os.lseek(fd, line_start, os.SEEK_SET)
+        parts: List[bytes] = []
+        rem = line_len
+        while rem > 0:
+            chunk = os.read(fd, min(chunk_size, rem))
+            if not chunk:
+                break
+            rem -= len(chunk)
+            parts.append(chunk)
+        raw_line = b"".join(parts).decode("utf-8", errors="replace").strip()
+        if not raw_line:
+            return fallback
+        try:
+            parsed = json.loads(raw_line)
+        except (ValueError, RecursionError):
+            return fallback
+        return parsed if isinstance(parsed, dict) else fallback
 
     rel_parts = (safe_cid, ".system_generated", "logs", "transcript.jsonl")
     cur = brain_root
@@ -278,24 +363,39 @@ def inspect_transcript(brain_root: str, cid: str) -> TranscriptSummary:
     except (OSError, ValueError):
         return summary
 
-    # 以 O_NOFOLLOW | O_NONBLOCK + S_ISREG 開啟並限制讀取視窗上限（16 MiB），防堵 FIFO 掛死與超大檔案記憶體暴增
-    max_scan_bytes = 16 * 1024 * 1024
+    try:
+        pre_st = os.lstat(tf)
+    except OSError:
+        return summary
+    if not stat.S_ISREG(pre_st.st_mode) or pre_st.st_size < 0:
+        return summary
+    if max_age_sec > 0 and now_epoch - pre_st.st_mtime > max_age_sec:
+        return summary
+
+    # 以 O_NOFOLLOW | O_NONBLOCK + S_ISREG 開啟並限制讀取視窗上限，防堵 FIFO 掛死與超大檔案記憶體暴增
+    backscan_limit = max(0, int(oversized_backscan_bytes))
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(tf, flags)
     except OSError:
         return summary
+    oversized_last_obj: Optional[Dict[str, Any]] = None
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size < 0:
             return summary
+        set_blocking = getattr(os, "set_blocking", None)
+        if set_blocking is not None:
+            try:
+                set_blocking(fd, True)
+            except OSError:
+                pass
         chunks: List[bytes] = []
         remaining = max_scan_bytes
-        if st.st_size > remaining:
-            os.lseek(fd, max(0, st.st_size - remaining), os.SEEK_SET)
-            skip_partial = True
-        else:
-            skip_partial = False
+        tail_start = max(0, st.st_size - remaining)
+        truncated = st.st_size > remaining
+        if truncated:
+            os.lseek(fd, tail_start, os.SEEK_SET)
         while remaining > 0:
             chunk = os.read(fd, min(65536, remaining))
             if not chunk:
@@ -303,10 +403,18 @@ def inspect_transcript(brain_root: str, cid: str) -> TranscriptSummary:
             remaining -= len(chunk)
             chunks.append(chunk)
         raw_bytes = b"".join(chunks)
-        if skip_partial:
+        if truncated:
             nl = raw_bytes.find(b"\n")
             raw_bytes = raw_bytes[nl + 1 :] if nl != -1 else b""
         lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
+        if backscan_limit > 0 and truncated and st.st_size > 0 and not any(ln.strip() for ln in lines):
+            # 若單一終端 JSONL 事件超過視窗上限，丟棄首個不完整行後會遺失結尾事件；改以有界回溯補讀避免漏報中斷
+            oversized_last_obj = _read_oversized_terminal_event(
+                fd,
+                file_size=st.st_size,
+                tail_start=tail_start,
+                max_backscan=backscan_limit,
+            )
     except OSError:
         return summary
     finally:
@@ -316,29 +424,91 @@ def inspect_transcript(brain_root: str, cid: str) -> TranscriptSummary:
             pass
 
     summary.exists = True
+    summary.truncated = truncated
     summary.step_count = len(lines)
-    for raw in lines:
+    summary.size_bytes = st.st_size
+    summary.mtime = st.st_mtime
+
+    marker_lower = restart_marker.lower() if restart_marker else ""
+    last_obj: Optional[Dict[str, Any]] = None
+    last_line_idx = 0
+    last_restart_idx = -1
+    last_done_planner_idx = -1
+    last_restart_key = ""
+    last_restart_epoch = 0.0
+
+    def _consume_event(idx: int, obj: Dict[str, Any]) -> None:
+        nonlocal last_obj, last_line_idx, last_restart_idx, last_done_planner_idx, last_restart_key, last_restart_epoch
+        last_obj = obj
+        last_line_idx = idx
+        tp = str(obj.get("type") or "")
+        status = str(obj.get("status") or "")
+        content = obj.get("content")
+        content_str = content if isinstance(content, str) else ""
+
+        if tp == "PLANNER_RESPONSE":
+            summary.planner_count += 1
+            summary.saw_activity = True
+            if obj.get("model"):
+                summary.last_model = str(obj["model"])
+            if status == "DONE" and content_str.strip():
+                last_done_planner_idx = idx
+        elif tp == "USER_INPUT" and obj.get("source") == "USER_EXPLICIT":
+            ts = parse_iso_epoch(obj.get("created_at"))
+            if ts >= summary.last_user_epoch:
+                summary.last_user_epoch = ts
+                summary.last_user_text = extract_user_request_body(str(content or ""))
+        elif (
+            marker_lower
+            and tp == "SYSTEM_MESSAGE"
+            and obj.get("source") == "SYSTEM"
+            and marker_lower in content_str.lower()
+        ):
+            # 僅採信 SYSTEM_MESSAGE 且 source=SYSTEM，避免模型或工具回覆引用同一片語造成誤報；無 step_index 時採內容雜湊穩定鍵
+            step_val = obj.get("step_index")
+            step_part = (
+                str(step_val)
+                if isinstance(step_val, int) and not isinstance(step_val, bool)
+                else f"content:{_hash16(content_str.strip())}"
+            )
+            created_raw = obj.get("created_at") if isinstance(obj.get("created_at"), str) else ""
+            last_restart_idx = idx
+            last_restart_epoch = parse_iso_epoch(created_raw)
+            last_restart_key = _hash16(f"{step_part}:{created_raw}")
+        elif tp and tp not in {"USER_INPUT", "SYSTEM_MESSAGE"}:
+            summary.saw_activity = True
+
+        summary.last_type = tp
+        summary.last_status = status
+        summary.last_content = str(content or "")
+        summary.last_has_content = bool(content_str.strip())
+
+    for idx, raw in enumerate(lines):
         if not raw.strip():
             continue
+        summary.saw_any_line = True
         try:
             obj = json.loads(raw)
         except (ValueError, RecursionError):
             continue
         if not isinstance(obj, dict):
             continue
-        tp = str(obj.get("type") or "")
-        if tp == "PLANNER_RESPONSE":
-            summary.planner_count += 1
-            if obj.get("model"):
-                summary.last_model = str(obj["model"])
-        elif tp == "USER_INPUT" and obj.get("source") == "USER_EXPLICIT":
-            ts = parse_iso_epoch(str(obj.get("created_at") or ""))
-            if ts >= summary.last_user_epoch:
-                summary.last_user_epoch = ts
-                summary.last_user_text = extract_user_request_body(str(obj.get("content") or ""))
-        summary.last_type = tp
-        summary.last_status = str(obj.get("status") or "")
-        summary.last_content = str(obj.get("content") or "")
+        _consume_event(idx, obj)
+
+    if last_obj is None and oversized_last_obj is not None:
+        summary.saw_any_line = True
+        _consume_event(0, oversized_last_obj)
+
+    if last_obj is not None:
+        step_val = last_obj.get("step_index")
+        summary.last_step_key = (
+            str(step_val)
+            if isinstance(step_val, int) and not isinstance(step_val, bool)
+            else f"s{st.st_size}:l{last_line_idx}"
+        )
+        summary.last_restart_key = last_restart_key
+        summary.last_restart_epoch = last_restart_epoch
+        summary.restart_active = bool(last_restart_idx >= 0 and last_restart_idx > last_done_planner_idx)
     return summary
 
 

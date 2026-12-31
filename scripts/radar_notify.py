@@ -26,13 +26,14 @@ _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
-from radar_rpc import _finite_epoch, parse_iso_epoch  # noqa: E402
+from radar_rpc import _finite_epoch  # noqa: E402
 from radar_transcript import (  # noqa: E402
     AnchorLineageStore,
     TranscriptSummary,
     _has_active_target,
     classify_anchor_section5,
     effective_supersession_epoch,
+    inspect_transcript,
     load_anchor_store,
     read_anchor_section5,
 )
@@ -70,25 +71,6 @@ class DetectedSessionEvent:
     restart_active: bool = False
     pending_op_key: str = ""
     idle_elapsed: bool = True
-    mtime: float = 0.0
-
-
-@dataclass(frozen=True)
-class _TranscriptTailInfo:
-    exists: bool = False
-    truncated: bool = False
-    saw_any_line: bool = False
-    saw_planner: bool = False
-    saw_activity: bool = False
-    last_user_epoch: float = 0.0
-    last_type: str = ""
-    last_status: str = ""
-    last_has_content: bool = False
-    last_step_key: str = ""
-    last_restart_key: str = ""
-    last_restart_epoch: float = 0.0
-    restart_active: bool = False
-    size_bytes: int = 0
     mtime: float = 0.0
 
 
@@ -399,249 +381,6 @@ def save_notify_state(
         raise SnapshotStateError(f"Failed to persist notify state {target_path}: {exc}") from exc
 
 
-def _read_transcript_tail(
-    brain_root: str,
-    cid: str,
-    *,
-    tail_bytes: int,
-    now_epoch: float,
-    max_age_sec: float,
-) -> Optional[_TranscriptTailInfo]:
-    """僅讀取單檔尾端（預設 256 KiB）並檢查每層符號連結，避免全量載入與 FIFO 阻塞。"""
-    if not _is_valid_cid(cid):
-        return None
-    rel_parts = (cid, ".system_generated", "logs", "transcript.jsonl")
-    cur = brain_root
-    for part in rel_parts:
-        cur = os.path.join(cur, part)
-        try:
-            lst = os.lstat(cur)
-            if stat.S_ISLNK(lst.st_mode):
-                return None
-        except OSError:
-            return None
-
-    tf = os.path.join(brain_root, *rel_parts)
-    try:
-        real_brain = os.path.realpath(brain_root)
-        real_tf = os.path.realpath(tf)
-        if os.path.commonpath([real_brain, real_tf]) != real_brain or real_tf == real_brain:
-            return None
-    except (OSError, ValueError):
-        return None
-
-    try:
-        pre_st = os.lstat(tf)
-    except OSError:
-        return None
-    if not stat.S_ISREG(pre_st.st_mode) or pre_st.st_size < 0:
-        return None
-    if max_age_sec > 0 and now_epoch - pre_st.st_mtime > max_age_sec:
-        return None
-
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    try:
-        fd = os.open(tf, flags)
-    except OSError:
-        return None
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size < 0:
-            return None
-        set_blocking = getattr(os, "set_blocking", None)
-        if set_blocking is not None:
-            try:
-                set_blocking(fd, True)
-            except OSError:
-                pass
-        truncated = st.st_size > tail_bytes
-        if truncated:
-            os.lseek(fd, max(0, st.st_size - tail_bytes), os.SEEK_SET)
-        remaining = tail_bytes
-        chunks: List[bytes] = []
-        while remaining > 0:
-            chunk = os.read(fd, min(65536, remaining))
-            if not chunk:
-                break
-            remaining -= len(chunk)
-            chunks.append(chunk)
-        raw_bytes = b"".join(chunks)
-        if truncated:
-            nl = raw_bytes.find(b"\n")
-            raw_bytes = raw_bytes[nl + 1 :] if nl != -1 else b""
-        lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
-        oversized_last_obj: Optional[Dict[str, Any]] = None
-        if truncated and st.st_size > 0 and not any(ln.strip() for ln in lines):
-            # 若單一終端 JSONL 事件超過 tail_bytes，丟棄首個不完整行後會遺失整個結尾事件；改以有界回溯讀取該行前綴避免漏報中斷
-            oversized_last_obj = _read_oversized_terminal_event_prefix(
-                fd,
-                file_size=st.st_size,
-                tail_start=max(0, st.st_size - tail_bytes),
-            )
-    except OSError:
-        return None
-    finally:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-
-    saw_any = False
-    saw_planner = False
-    saw_activity = False
-    last_user_epoch = 0.0
-    last_obj: Optional[Dict[str, Any]] = None
-    last_line_idx = 0
-    last_restart_idx = -1
-    last_done_planner_idx = -1
-    last_restart_key = ""
-    last_restart_epoch = 0.0
-
-    for idx, raw_line in enumerate(lines):
-        if not raw_line.strip():
-            continue
-        saw_any = True
-        try:
-            obj = json.loads(raw_line)
-        except (ValueError, RecursionError):
-            continue
-        if not isinstance(obj, dict):
-            continue
-        last_obj = obj
-        last_line_idx = idx
-        tp = str(obj.get("type") or "")
-        status = str(obj.get("status") or "")
-        content = obj.get("content")
-        content_str = content if isinstance(content, str) else ""
-
-        if tp == "PLANNER_RESPONSE":
-            saw_planner = True
-            saw_activity = True
-            if status == "DONE" and content_str.strip():
-                last_done_planner_idx = idx
-        elif tp == "USER_INPUT" and obj.get("source") == "USER_EXPLICIT":
-            ts = parse_iso_epoch(obj.get("created_at"))
-            if ts >= last_user_epoch:
-                last_user_epoch = ts
-        elif (
-            tp == "SYSTEM_MESSAGE"
-            and obj.get("source") == "SYSTEM"
-            and SERVER_RESTART_MARKER in content_str.lower()
-        ):
-            # 僅採信 SYSTEM_MESSAGE 且 source=SYSTEM，避免模型或工具回覆引用同一片語造成誤報
-            step_val = obj.get("step_index")
-            step_part = (
-                str(step_val)
-                if isinstance(step_val, int) and not isinstance(step_val, bool)
-                else f"content:{_hash_token(content_str.strip(), 16)}"
-            )
-            created_raw = obj.get("created_at") if isinstance(obj.get("created_at"), str) else ""
-            last_restart_idx = idx
-            last_restart_epoch = parse_iso_epoch(created_raw)
-            last_restart_key = _hash_token(f"{step_part}:{created_raw}", length=16)
-        elif tp and tp not in {"USER_INPUT", "SYSTEM_MESSAGE"}:
-            saw_activity = True
-
-    if last_obj is None and oversized_last_obj is not None:
-        saw_any = True
-        last_obj = oversized_last_obj
-        if str(last_obj.get("type") or "") == "PLANNER_RESPONSE":
-            saw_planner = True
-            saw_activity = True
-
-    if last_obj is None:
-        return _TranscriptTailInfo(
-            exists=True,
-            truncated=truncated,
-            saw_any_line=saw_any,
-            size_bytes=st.st_size,
-            mtime=st.st_mtime,
-        )
-
-    step_val = last_obj.get("step_index")
-    last_step_key = (
-        str(step_val)
-        if isinstance(step_val, int) and not isinstance(step_val, bool)
-        else f"s{st.st_size}:l{last_line_idx}"
-    )
-    last_content = last_obj.get("content")
-    return _TranscriptTailInfo(
-        exists=True,
-        truncated=truncated,
-        saw_any_line=saw_any,
-        saw_planner=saw_planner,
-        saw_activity=saw_activity,
-        last_user_epoch=last_user_epoch,
-        last_type=str(last_obj.get("type") or ""),
-        last_status=str(last_obj.get("status") or ""),
-        last_has_content=bool(isinstance(last_content, str) and last_content.strip()),
-        last_step_key=last_step_key,
-        last_restart_key=last_restart_key,
-        last_restart_epoch=last_restart_epoch,
-        restart_active=bool(last_restart_idx >= 0 and last_restart_idx > last_done_planner_idx),
-        size_bytes=st.st_size,
-        mtime=st.st_mtime,
-    )
-
-
-def _read_oversized_terminal_event_prefix(
-    fd: int,
-    *,
-    file_size: int,
-    tail_start: int,
-) -> Dict[str, Any]:
-    """對超過 tail_bytes 的終端 JSONL 事件執行有界向後搜尋並解析完整 JSON 行（上限 4 MiB，避免欄位順序導致誤判；失敗則 fail-closed）。"""
-    chunk_size = 65536
-    min_offset = max(0, tail_start - MAX_OVERSIZED_LINE_BACKSCAN)
-    pos = tail_start
-    line_start: Optional[int] = None
-    while pos > min_offset:
-        read_start = max(min_offset, pos - chunk_size)
-        read_len = pos - read_start
-        os.lseek(fd, read_start, os.SEEK_SET)
-        buf = os.read(fd, read_len)
-        if not buf:
-            break
-        idx = buf.rfind(b"\n")
-        if idx != -1:
-            line_start = read_start + idx + 1
-            break
-        pos = read_start
-    if line_start is None and min_offset == 0:
-        line_start = 0
-
-    fallback = {
-        "type": "OVERSIZED_TAIL_EVENT",
-        "status": "TRUNCATED",
-        "step_index": f"oversized:{file_size}",
-        "content": "",
-    }
-    if line_start is None:
-        return fallback
-
-    line_len = file_size - line_start
-    if line_len <= 0 or line_len > MAX_OVERSIZED_LINE_BACKSCAN:
-        return fallback
-
-    os.lseek(fd, line_start, os.SEEK_SET)
-    chunks: List[bytes] = []
-    remaining = line_len
-    while remaining > 0:
-        chunk = os.read(fd, min(chunk_size, remaining))
-        if not chunk:
-            break
-        remaining -= len(chunk)
-        chunks.append(chunk)
-    raw_line = b"".join(chunks).decode("utf-8", errors="replace").strip()
-    if not raw_line:
-        return fallback
-    try:
-        parsed = json.loads(raw_line)
-    except (ValueError, RecursionError):
-        return fallback
-    return parsed if isinstance(parsed, dict) else fallback
-
-
 def _build_relay_edges(
     anchor_store: AnchorLineageStore,
     *,
@@ -743,7 +482,8 @@ def scan_local_events(
     }
     events: Dict[str, DetectedSessionEvent] = {}
     scanned_cids: Set[str] = set()
-    tail_candidates: List[Tuple[str, _TranscriptTailInfo]] = []
+    tail_candidates: List[Tuple[str, TranscriptSummary]] = []
+    # 供 effective_supersession_epoch 查閱子對話（採預設 16 MiB 視窗，與尾端通知視窗分離）
     transcript_cache: Dict[str, TranscriptSummary] = {}
 
     if os.path.isdir(brain_dir):
@@ -761,14 +501,16 @@ def scan_local_events(
             cid = entry.name
             if not _is_valid_cid(cid):
                 continue
-            tail = _read_transcript_tail(
+            tail = inspect_transcript(
                 brain_dir,
                 cid,
-                tail_bytes=tail_bytes,
+                max_scan_bytes=tail_bytes,
                 now_epoch=now_epoch,
                 max_age_sec=max_age_sec,
+                oversized_backscan_bytes=MAX_OVERSIZED_LINE_BACKSCAN,
+                restart_marker=SERVER_RESTART_MARKER,
             )
-            if tail is None:
+            if not tail.exists:
                 continue
             active_cids.add(cid)
             scanned_cids.add(cid)
@@ -809,7 +551,7 @@ def scan_local_events(
             if idle_sec >= min_idle_sec or restart_active:
                 has_unstarted_transcript = (
                     not tail.truncated
-                    and not tail.saw_planner
+                    and tail.planner_count == 0
                     and not tail.saw_activity
                     and (tail.saw_any_line or incoming_relay is not None)
                 )
