@@ -65,6 +65,7 @@ class DetectedSessionEvent:
     restart_key: str = ""
     restart_active: bool = False
     pending_op_key: str = ""
+    idle_elapsed: bool = True
     mtime: float = 0.0
 
 
@@ -700,6 +701,7 @@ def scan_local_events(
                 restart_key=restart_key,
                 restart_active=restart_active,
                 pending_op_key=pending_op_key,
+                idle_elapsed=(idle_sec >= min_idle_sec),
                 mtime=tail.mtime,
             )
 
@@ -793,17 +795,23 @@ def _compute_diff_and_next_state(
                     }
                 )
 
-        if ev.state_key and ev.state_key != prev_state_key:
-            # 同一輪若已因 SERVER_RESTART(active=True) 提醒過，仍寫入 state_key 去重，但通知摘要不再重複計次
-            if prev_state.baseline_initialized and not emitted_active_restart:
-                new_alerts.append(
-                    {
-                        "cid_hash": cid_hash[:12],
-                        "kind": ev.state_kind,
-                    }
-                )
+        effective_state_key = prev_state_key
+        if not ev.state_key:
+            # 對話已恢復為健康狀態，無論是否逾寬限期皆清除舊 state_key
+            effective_state_key = ""
+        elif ev.idle_elapsed or not prev_state.baseline_initialized or emitted_active_restart:
+            # 僅於已逾寬限期、建立初始基準或剛送出 active SERVER_RESTART 時更新 state_key，避免重啟後復工之活躍工具步驟在寬限期內誤報中斷
+            if ev.state_key != prev_state_key:
+                if prev_state.baseline_initialized and not emitted_active_restart and ev.idle_elapsed:
+                    new_alerts.append(
+                        {
+                            "cid_hash": cid_hash[:12],
+                            "kind": ev.state_kind,
+                        }
+                    )
+                effective_state_key = ev.state_key
 
-        has_signal = bool(ev.state_key or ev.restart_key or ev.pending_op_key)
+        has_signal = bool(effective_state_key or ev.restart_key or ev.pending_op_key)
         preserved_restart_key = ev.restart_key or prev_restart_key
         if not has_signal and not preserved_restart_key:
             # 健康且未曾觸發重啟的對話不寫入狀態檔，若先前曾有中斷紀錄則於復原後移除以維持檔案精簡
@@ -813,7 +821,7 @@ def _compute_diff_and_next_state(
             continue
 
         updated_entry = {
-            "state_key": ev.state_key,
+            "state_key": effective_state_key,
             "restart_key": preserved_restart_key,
             "pending_op_key": ev.pending_op_key,
             "mtime": _sanitize_epoch(max(ev.mtime, _sanitize_epoch(prev.get("mtime", 0.0)))),

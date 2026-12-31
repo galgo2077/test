@@ -823,6 +823,65 @@ class RadarNotifyTests(unittest.TestCase):
         self.assertEqual(later["new_alert_count"], 0)
         self.assertEqual(len(calls), 1)
 
+    def test_resumed_tool_after_restart_keeps_idle_grace_period(self) -> None:
+        """回歸 Round 2 P2：重啟通知後復工執行工具步驟時，寬限期內不得誤報 PAUSED_INTERRUPTED；唯有真正卡死逾寬限期才提醒。"""
+        calls: list[tuple[str, str]] = []
+        rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            now_fn=lambda: self.now,
+            notify_fn=lambda t, b: (calls.append((t, b)) or (True, "sent")),
+        )
+        restart_ev = {
+            "type": "SYSTEM_MESSAGE",
+            "source": "SYSTEM",
+            "status": "DONE",
+            "step_index": 1,
+            "created_at": _iso_utc(self.now + 1),
+            "content": "[Message] sender=system content=[Notice] All your background tasks have been stopped due to server restart.",
+        }
+        _write_transcript(self.brain, "synth-resume-after-restart", [restart_ev], mtime=self.now + 1)
+        r1 = rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            now_fn=lambda: self.now + 5,
+            notify_fn=lambda t, b: (calls.append((t, b)) or (True, "sent")),
+        )
+        self.assertEqual(r1["counts_by_kind"], {"SERVER_RESTART": 1})
+
+        # 復工追加一個 RUNNING 工具步驟，距 mtime 僅 1 秒（< min_idle_sec=120）-> 不應誤報
+        _write_transcript(
+            self.brain,
+            "synth-resume-after-restart",
+            [
+                restart_ev,
+                {"type": "GENERIC", "status": "RUNNING", "step_index": 2, "content": "working"},
+            ],
+            mtime=self.now + 19,
+        )
+        r2 = rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            now_fn=lambda: self.now + 20,
+            notify_fn=lambda t, b: (calls.append((t, b)) or (True, "sent")),
+        )
+        self.assertEqual(r2["new_alert_count"], 0)
+        self.assertEqual(len(calls), 1)
+
+        # 若該工具步驟真的卡住超過寬限期 -> 仍應正確發出 PAUSED_INTERRUPTED 提醒
+        r3 = rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            now_fn=lambda: self.now + 300,
+            notify_fn=lambda t, b: (calls.append((t, b)) or (True, "sent")),
+        )
+        self.assertEqual(r3["counts_by_kind"], {"PAUSED_INTERRUPTED": 1})
+        self.assertEqual(len(calls), 2)
+
     def test_truncated_reactivated_parent_is_not_suppressed(self) -> None:
         """回歸 P2：交棒後使用者重新發言被超過 tail_bytes 的工具輸出推出尾端時，不得誤判為仍被取代。"""
         rn.run_once(
