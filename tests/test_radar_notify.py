@@ -1311,12 +1311,21 @@ class RadarNotifyTests(unittest.TestCase):
         self.assertEqual(alerts, [])
         self.assertEqual(wm, loaded.evicted_through_epoch)
 
-        # 回歸 Codex P2：較舊健康 transcript 上新增的近期 pending_op 必須採用 op 時間戳而非被水位線誤壓制
+        # 回歸 Codex P2 + Option B：較舊 transcript（含歷史 restart 與中斷）上新增的近期 numeric-epoch pending_op
+        # 僅應觸發 PAUSED_PENDING_RELAY 一次，不得重發舊訊號，且第二次掃描不得重複提醒
         _write_transcript(
             self.brain,
             "synth-old-healthy-with-new-op",
             [
-                {"type": "PLANNER_RESPONSE", "status": "DONE", "step_index": 1, "content": "done"},
+                {
+                    "type": "SYSTEM_MESSAGE",
+                    "source": "SYSTEM",
+                    "status": "DONE",
+                    "step_index": 1,
+                    "created_at": _iso_utc(loaded.evicted_through_epoch - 600),
+                    "content": "stopped due to server restart",
+                },
+                {"type": "GENERIC", "status": "ERROR", "step_index": 2, "content": "old error"},
             ],
             mtime=loaded.evicted_through_epoch - 500,
         )
@@ -1328,7 +1337,7 @@ class RadarNotifyTests(unittest.TestCase):
                     "source_cid": "synth-old-healthy-with-new-op",
                     "operation_id": "op-after-eviction",
                     "phase": "prepared",
-                    "updated_at": _iso_utc(self.now - 180),
+                    "updated_at": self.now - 180,
                 },
                 f,
             )
@@ -1340,6 +1349,30 @@ class RadarNotifyTests(unittest.TestCase):
             notify_fn=lambda t, b: (True, "sent"),
         )
         self.assertEqual(r_new_op["counts_by_kind"], {"PAUSED_PENDING_RELAY": 1})
+        r_new_op_repeat = rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            now_fn=lambda: self.now,
+            notify_fn=lambda t, b: (True, "sent"),
+        )
+        self.assertEqual(r_new_op_repeat["new_alert_count"], 0)
+
+        # 回歸 Option B P1：異常未來時間戳不得污染保留期或 evicted_through_epoch
+        future_entries = dict(full_entries)
+        future_entries[rn._hash_token("future-poison", 24)] = {
+            "state_key": "PAUSED_INTERRUPTED:future",
+            "restart_key": "",
+            "pending_op_key": "",
+            "mtime": self.now + 10 * 86400.0,
+        }
+        _, clamped_wm = rn._prune_entries_with_watermark(
+            future_entries,
+            self.now,
+            max_bytes=rn.MAX_STATE_BYTES,
+            prev_evicted_through_epoch=self.now + 5 * 86400.0,
+        )
+        self.assertLessEqual(clamped_wm, self.now + rn.FUTURE_SKEW_GRACE_SEC)
 
     def test_concurrent_run_once_serializes_delivery_and_dry_run_skips_lockfile(self) -> None:
         """回歸 CodeRabbit：並發執行 run_once 時須由排他鎖序列化避免重複通知；--dry-run 不得建立鎖檔。"""
