@@ -151,6 +151,7 @@ class ModuleReexportsAndCompatibilityTests(unittest.TestCase):
             "_SEC5_COUNT_WORDS",
             "_SEC5_HEADING_RE",
             "extract_anchor_section5",
+            "classify_anchor_section5",
             "read_anchor_section5",
         }
 

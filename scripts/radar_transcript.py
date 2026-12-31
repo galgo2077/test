@@ -22,7 +22,16 @@ if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 from radar_rpc import MAX_RPC_BYTES, _as_dict, _finite_epoch, parse_iso_epoch  # noqa: E402
-from radar_text_hygiene import _strip_fenced_code  # noqa: E402
+from radar_text_hygiene import (  # noqa: E402
+    _IDLE_COMPLETED_DOUBLE_NEG_RE,
+    _IDLE_COMPLETED_NEGATED_RE,
+    _IDLE_COMPLETED_PATTERNS,
+    _USER_CHOICE_PATTERNS,
+    _strip_fenced_and_inline_code,
+    _strip_fenced_code,
+    matches_gate_pattern,
+    parse_eof_state_contract,
+)
 
 __all__ = [
     "load_projects_map",
@@ -35,6 +44,7 @@ __all__ = [
     "_SEC5_COUNT_WORDS",
     "_SEC5_HEADING_RE",
     "extract_anchor_section5",
+    "classify_anchor_section5",
     "read_anchor_section5",
 ]
 
@@ -412,6 +422,57 @@ def extract_anchor_section5(
         # 以雙換行隔離補回之未閉合圍欄首行，避免下游段落級行內反引號剝除與第五節內文反引號意外配對
         return f"{fence_char * fence_len}\n\n{sec5}"
     return sec5
+
+
+def classify_anchor_section5(sec5: str) -> Optional[Tuple[str, str, str, str]]:
+    """
+    對交接筆記第五節執行單一來源分類（Tier-2 EOF 契約優先，其次凍結的閘門／選擇題或問號／已完工規則）。
+    回傳 (category, reason, state_source, reply_tail)，若無明確停放語意則回傳 None。
+    """
+    if not sec5:
+        return None
+    tail = re.sub(r"\s+", " ", sec5)[:180]
+    sec5_contract = parse_eof_state_contract(sec5)
+    if sec5_contract is not None:
+        detail = sec5_contract.gate or sec5_contract.reason
+        reason = (
+            f"Idle 交接筆記 EOF 契約: {sec5_contract.state} ({detail})"
+            if detail
+            else f"Idle 交接筆記 EOF 契約: {sec5_contract.state}"
+        )
+        return (sec5_contract.state, reason, "eof_contract", tail)
+
+    sec5_non_fenced = _strip_fenced_code(sec5)
+    sec5_clean = _strip_fenced_and_inline_code(sec5)
+    sec5_clean_lines = [ln for ln in sec5_clean.splitlines() if ln.strip()]
+    sec5_last_line = (
+        re.sub(r"[*_~\"'」』）)]+$", "", sec5_clean_lines[-1].strip())
+        if sec5_clean_lines
+        else ""
+    )
+    if matches_gate_pattern(sec5_non_fenced):
+        return (
+            "BLOCKED_GATE",
+            "Idle 交接筆記標明需擁有者／審查閘門核准後才可執行",
+            "anchor_section5",
+            tail,
+        )
+    if _USER_CHOICE_PATTERNS.search(sec5_clean) or sec5_last_line.endswith(("?", "？")):
+        return (
+            "WAITING_USER",
+            "Idle 交接筆記列出多方案選項或待確認提問，待使用者拍板",
+            "anchor_section5",
+            tail,
+        )
+    sec5_for_neg = _IDLE_COMPLETED_DOUBLE_NEG_RE.sub(" ", sec5_clean)
+    if _IDLE_COMPLETED_PATTERNS.search(sec5_clean) and not _IDLE_COMPLETED_NEGATED_RE.search(sec5_for_neg):
+        return (
+            "DONE",
+            "Idle 交接筆記已標明任務 100% 完成無待辦",
+            "anchor_section5",
+            tail,
+        )
+    return None
 
 
 def read_anchor_section5(relay: Optional[Dict[str, Any]]) -> str:

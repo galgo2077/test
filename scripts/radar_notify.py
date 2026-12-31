@@ -27,17 +27,12 @@ if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 from radar_rpc import _finite_epoch, parse_iso_epoch  # noqa: E402
-from radar_text_hygiene import (  # noqa: E402
-    _IDLE_COMPLETED_DOUBLE_NEG_RE,
-    _IDLE_COMPLETED_NEGATED_RE,
-    _IDLE_COMPLETED_PATTERNS,
-    _USER_CHOICE_PATTERNS,
-    _strip_fenced_and_inline_code,
-    _strip_fenced_code,
-    matches_gate_pattern,
-    parse_eof_state_contract,
+from radar_transcript import (  # noqa: E402
+    AnchorLineageStore,
+    classify_anchor_section5,
+    load_anchor_store,
+    read_anchor_section5,
 )
-from radar_transcript import AnchorLineageStore, load_anchor_store, read_anchor_section5  # noqa: E402
 from radar_watch import SnapshotStateError, _sanitize_epoch, _validate_existing_regular_file  # noqa: E402
 
 NOTIFY_SCHEMA_VERSION = 1
@@ -162,7 +157,29 @@ def _sanitize_state_entry(raw: Any) -> Optional[Dict[str, Any]]:
     }
 
 
-def _prune_entries(entries: Dict[str, Dict[str, Any]], now_epoch: float) -> Dict[str, Dict[str, Any]]:
+def _encode_state_payload(
+    entries: Dict[str, Dict[str, Any]],
+    *,
+    baseline_initialized: bool,
+    now_epoch: float,
+) -> bytes:
+    payload = {
+        "version": NOTIFY_SCHEMA_VERSION,
+        "updated_epoch": _sanitize_epoch(now_epoch),
+        "baseline_initialized": bool(baseline_initialized),
+        "notified_events": {k: entries[k] for k in sorted(entries.keys())},
+    }
+    return (json.dumps(payload, ensure_ascii=False, allow_nan=False, indent=2) + "\n").encode("utf-8")
+
+
+def _prune_entries(
+    entries: Dict[str, Dict[str, Any]],
+    now_epoch: float,
+    *,
+    max_bytes: int = MAX_STATE_BYTES,
+    baseline_initialized: bool = True,
+) -> Dict[str, Dict[str, Any]]:
+    """同時依保存期限、筆數上限與序列化位元組預算修剪舊紀錄，防止觸頂後寫入失敗造成重複通知。"""
     cutoff = max(0.0, now_epoch - RETENTION_SECONDS)
     kept = [
         (k, v)
@@ -173,7 +190,23 @@ def _prune_entries(entries: Dict[str, Dict[str, Any]], now_epoch: float) -> Dict
         and _sanitize_epoch(v.get("mtime", 0.0)) >= cutoff
     ]
     kept.sort(key=lambda pair: (-_sanitize_epoch(pair[1].get("mtime", 0.0)), pair[0]))
-    return {k: v for k, v in kept[:MAX_STATE_ENTRIES]}
+    capped = kept[:MAX_STATE_ENTRIES]
+    candidate = {k: v for k, v in capped}
+    if len(_encode_state_payload(candidate, baseline_initialized=baseline_initialized, now_epoch=now_epoch)) <= max_bytes:
+        return candidate
+    lo = 0
+    hi = len(capped)
+    best: Dict[str, Dict[str, Any]] = {}
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        trial = {k: v for k, v in capped[:mid]}
+        encoded = _encode_state_payload(trial, baseline_initialized=baseline_initialized, now_epoch=now_epoch)
+        if len(encoded) <= max_bytes:
+            best = trial
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best
 
 
 def load_notify_state(state_file: Optional[str] = None) -> LoadedNotifyState:
@@ -290,14 +323,8 @@ def save_notify_state(
         _validate_existing_regular_file(existing_st, target_path)
 
     eff_now = _sanitize_epoch(time.time() if now_epoch is None else now_epoch)
-    pruned = _prune_entries(entries, eff_now)
-    payload = {
-        "version": NOTIFY_SCHEMA_VERSION,
-        "updated_epoch": eff_now,
-        "baseline_initialized": bool(baseline_initialized),
-        "notified_events": {k: pruned[k] for k in sorted(pruned.keys())},
-    }
-    encoded = (json.dumps(payload, ensure_ascii=False, allow_nan=False, indent=2) + "\n").encode("utf-8")
+    pruned = _prune_entries(entries, eff_now, max_bytes=MAX_STATE_BYTES, baseline_initialized=baseline_initialized)
+    encoded = _encode_state_payload(pruned, baseline_initialized=baseline_initialized, now_epoch=eff_now)
     if len(encoded) > MAX_STATE_BYTES:
         raise SnapshotStateError(
             f"Notify state payload ({len(encoded)} bytes) exceeds {MAX_STATE_BYTES} bytes limit: {target_path}"
@@ -539,8 +566,10 @@ def _is_superseded_by_relay(
     *,
     last_user_epoch: float,
     now_epoch: float,
+    truncated: bool = False,
+    transcript_mtime: float = 0.0,
 ) -> bool:
-    """檢查該對話是否已透過有效 relay 交棒給子對話，並保留交棒後使用者重新發言的保護。"""
+    """檢查該對話是否已透過有效 relay 交棒給子對話；若尾端被截斷且無可見使用者發言，於檔案更新晚於 relay 時 fail-closed 不抑制。"""
     relays = anchor_store.outgoing_by_source.get(cid) or []
     max_relay_ts = 0.0
     for relay in relays:
@@ -554,26 +583,17 @@ def _is_superseded_by_relay(
             max_relay_ts = ts
     if max_relay_ts <= 0.0:
         return False
+    if truncated and last_user_epoch <= 0.0 and transcript_mtime >= max_relay_ts:
+        return False
     return last_user_epoch <= max_relay_ts
 
 
 def _is_parked_idle_anchor(relay: Optional[Dict[str, Any]]) -> bool:
-    """重用既有第五節與 Tier-2 EOF 契約判定，避免將刻意停放在閘門或已完工的 idle 交接誤報為未啟動。"""
+    """直接重用 radar_transcript.classify_anchor_section5，與 resume_paused.py 維持單一分類真相。"""
     if not isinstance(relay, dict):
         return False
     sec5 = read_anchor_section5(relay)
-    if not sec5:
-        return False
-    contract = parse_eof_state_contract(sec5)
-    if contract is not None:
-        return contract.state in {"BLOCKED_GATE", "WAITING_USER", "DONE"}
-    if matches_gate_pattern(_strip_fenced_code(sec5)):
-        return True
-    sec5_clean = _strip_fenced_and_inline_code(sec5)
-    if _USER_CHOICE_PATTERNS.search(sec5_clean):
-        return True
-    sec5_for_neg = _IDLE_COMPLETED_DOUBLE_NEG_RE.sub(" ", sec5_clean)
-    return bool(_IDLE_COMPLETED_PATTERNS.search(sec5_clean) and not _IDLE_COMPLETED_NEGATED_RE.search(sec5_for_neg))
+    return classify_anchor_section5(sec5) is not None
 
 
 def scan_local_events(
@@ -622,6 +642,8 @@ def scan_local_events(
                 anchor_store,
                 last_user_epoch=tail.last_user_epoch,
                 now_epoch=now_epoch,
+                truncated=tail.truncated,
+                transcript_mtime=tail.mtime,
             ):
                 continue
 
@@ -640,9 +662,16 @@ def scan_local_events(
             state_kind = ""
             state_key = ""
             idle_sec = now_epoch - tail.mtime
-            if idle_sec >= min_idle_sec:
-                if not tail.truncated and tail.saw_any_line and not tail.saw_planner and not tail.saw_activity:
-                    incoming_relay = anchor_store.incoming_by_spawned.get(cid)
+            incoming_relay = anchor_store.incoming_by_spawned.get(cid)
+            # 若已有確認的 active restart，即使尚未逾越 min_idle_sec 也先記錄當下 state_key，避免逾寬限期後對同一事件重複通知
+            if idle_sec >= min_idle_sec or restart_active:
+                has_unstarted_transcript = (
+                    not tail.truncated
+                    and not tail.saw_planner
+                    and not tail.saw_activity
+                    and (tail.saw_any_line or incoming_relay is not None)
+                )
+                if has_unstarted_transcript:
                     if not _is_parked_idle_anchor(incoming_relay):
                         state_kind = "PAUSED_UNSTARTED"
                         state_key = f"PAUSED_UNSTARTED:{_hash_token(f'{tail.size_bytes}:{tail.last_step_key}', 16)}"

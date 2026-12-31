@@ -91,6 +91,7 @@ from radar_transcript import (  # noqa: E402
     _ANCHOR_TRUNCATED_SENTINEL,
     _SEC5_COUNT_WORDS,
     _SEC5_HEADING_RE,
+    classify_anchor_section5,
     extract_anchor_section5,
     extract_user_request_body,
     inspect_transcript,
@@ -736,89 +737,27 @@ def classify_leaf_session(
         incoming_relay and ts_info.planner_count == 0
     ) or (not ts_info.exists) or (ts_info.step_count > 0 and ts_info.planner_count == 0):
         sec5 = read_anchor_section5(incoming_relay)
-        if sec5:
-            sec5_contract = parse_eof_state_contract(sec5)
-            if sec5_contract is not None:
-                return SessionAuditItem(
-                    cid=cid,
-                    title=title,
-                    project_id=project_id,
-                    project_name=project_name,
-                    workspace_path=workspace_path,
-                    run_state=run_state,
-                    category=sec5_contract.state,
-                    reason=_format_eof_contract_reason(sec5_contract, from_section5=True),
-                    update_epoch=update_epoch,
-                    step_count=ts_info.step_count,
-                    model=model,
-                    incoming_relay=incoming_relay,
-                    incoming_binding=incoming_binding,
-                    last_user_text=ts_info.last_user_text,
-                    last_reply_tail=re.sub(r"\s+", " ", sec5)[:180],
-                    state_source="eof_contract",
-                )
-            sec5_non_fenced = _strip_fenced_code(sec5)
-            sec5_clean = _strip_fenced_and_inline_code(sec5)
-            sec5_clean_lines = [ln for ln in sec5_clean.splitlines() if ln.strip()]
-            sec5_last_line = re.sub(r"[*_~\"'」』）)]+$", "", sec5_clean_lines[-1].strip()) if sec5_clean_lines else ""
-            if matches_gate_pattern(sec5_non_fenced):
-                return SessionAuditItem(
-                    cid=cid,
-                    title=title,
-                    project_id=project_id,
-                    project_name=project_name,
-                    workspace_path=workspace_path,
-                    run_state=run_state,
-                    category="BLOCKED_GATE",
-                    reason="Idle 交接筆記標明需擁有者／審查閘門核准後才可執行",
-                    update_epoch=update_epoch,
-                    step_count=ts_info.step_count,
-                    model=model,
-                    incoming_relay=incoming_relay,
-                    incoming_binding=incoming_binding,
-                    last_user_text=ts_info.last_user_text,
-                    last_reply_tail=re.sub(r"\s+", " ", sec5)[:180],
-                    state_source="anchor_section5",
-                )
-            if _USER_CHOICE_PATTERNS.search(sec5_clean) or sec5_last_line.endswith(("?", "？")):
-                return SessionAuditItem(
-                    cid=cid,
-                    title=title,
-                    project_id=project_id,
-                    project_name=project_name,
-                    workspace_path=workspace_path,
-                    run_state=run_state,
-                    category="WAITING_USER",
-                    reason="Idle 交接筆記列出多方案選項或待確認提問，待使用者拍板",
-                    update_epoch=update_epoch,
-                    step_count=ts_info.step_count,
-                    model=model,
-                    incoming_relay=incoming_relay,
-                    incoming_binding=incoming_binding,
-                    last_user_text=ts_info.last_user_text,
-                    last_reply_tail=re.sub(r"\s+", " ", sec5)[:180],
-                    state_source="anchor_section5",
-                )
-            sec5_for_neg = _IDLE_COMPLETED_DOUBLE_NEG_RE.sub(" ", sec5_clean)
-            if _IDLE_COMPLETED_PATTERNS.search(sec5_clean) and not _IDLE_COMPLETED_NEGATED_RE.search(sec5_for_neg):
-                return SessionAuditItem(
-                    cid=cid,
-                    title=title,
-                    project_id=project_id,
-                    project_name=project_name,
-                    workspace_path=workspace_path,
-                    run_state=run_state,
-                    category="DONE",
-                    reason="Idle 交接筆記已標明任務 100% 完成無待辦",
-                    update_epoch=update_epoch,
-                    step_count=ts_info.step_count,
-                    model=model,
-                    incoming_relay=incoming_relay,
-                    incoming_binding=incoming_binding,
-                    last_user_text=ts_info.last_user_text,
-                    last_reply_tail=re.sub(r"\s+", " ", sec5)[:180],
-                    state_source="anchor_section5",
-                )
+        sec5_match = classify_anchor_section5(sec5)
+        if sec5_match is not None:
+            sec5_category, sec5_reason, sec5_source, sec5_tail = sec5_match
+            return SessionAuditItem(
+                cid=cid,
+                title=title,
+                project_id=project_id,
+                project_name=project_name,
+                workspace_path=workspace_path,
+                run_state=run_state,
+                category=sec5_category,
+                reason=sec5_reason,
+                update_epoch=update_epoch,
+                step_count=ts_info.step_count,
+                model=model,
+                incoming_relay=incoming_relay,
+                incoming_binding=incoming_binding,
+                last_user_text=ts_info.last_user_text,
+                last_reply_tail=sec5_tail,
+                state_source=sec5_source,
+            )
         return SessionAuditItem(
             cid=cid,
             title=title,

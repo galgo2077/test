@@ -696,7 +696,7 @@ class RadarNotifyTests(unittest.TestCase):
                 "pending_op_key": "",
                 "mtime": self.now - idx,
             }
-        pruned = rn._prune_entries(entries, self.now)
+        pruned = rn._prune_entries(entries, self.now, max_bytes=10 * 1024 * 1024)
         self.assertNotIn(old_key, pruned)
         self.assertEqual(len(pruned), rn.MAX_STATE_ENTRIES)
 
@@ -708,6 +708,208 @@ class RadarNotifyTests(unittest.TestCase):
             ok, status = rn.send_macos_notification("Title", "Body")
         self.assertFalse(ok)
         self.assertEqual(status, "failed")
+
+    def test_section5_question_idle_anchor_uses_shared_classifier(self) -> None:
+        """回歸 P1：尾行問號結尾的 idle 交接筆記須與 resume_paused.classify_leaf_session 一致判定為 WAITING_USER，不誤報 PAUSED_UNSTARTED。"""
+        rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            now_fn=lambda: self.now,
+            notify_fn=lambda t, b: (True, "sent"),
+        )
+        anchor_file = os.path.join(self.anchors, "note-question.md")
+        with open(anchor_file, "w", encoding="utf-8") as f:
+            f.write("## 5. Next\nWhich region should be used?\n")
+        _write_anchor_json(
+            self.anchors,
+            ".relays",
+            "relay-question.json",
+            {
+                "source_cid": "synth-q-src",
+                "spawned_cid": "synth-q-child",
+                "operation_id": "op-q-1",
+                "snapshot_path": anchor_file,
+                "created_at": self.now - 500,
+            },
+        )
+        _write_transcript(
+            self.brain,
+            "synth-q-src",
+            [{"type": "PLANNER_RESPONSE", "status": "DONE", "step_index": 2, "content": "handed off"}],
+            mtime=self.now - 500,
+        )
+        _write_transcript(
+            self.brain,
+            "synth-q-child",
+            [{"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": _iso_utc(self.now - 500), "content": "go"}],
+            mtime=self.now - 500,
+        )
+        res = rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            now_fn=lambda: self.now,
+            notify_fn=lambda t, b: (True, "sent"),
+        )
+        self.assertEqual(res["new_alert_count"], 0)
+
+    def test_prune_entries_enforces_serialized_byte_budget(self) -> None:
+        """回歸 P2：2,500 筆含完整鍵值的紀錄若超過 512 KiB，須依位元組預算修剪且不阻礙狀態保存與去重。"""
+        full_entries: dict[str, dict[str, object]] = {}
+        for idx in range(2500):
+            full_entries[rn._hash_token(f"full-{idx}", 24)] = {
+                "state_key": f"PAUSED_INTERRUPTED:{rn._hash_token(f's-{idx}', 16)}",
+                "restart_key": rn._hash_token(f"r-{idx}", 16),
+                "pending_op_key": f"{rn._hash_token(f'p-{idx}', 16)}:prepared",
+                "mtime": self.now - idx,
+            }
+        raw_bytes = len(rn._encode_state_payload(full_entries, baseline_initialized=True, now_epoch=self.now))
+        self.assertGreater(raw_bytes, rn.MAX_STATE_BYTES)
+
+        saved_path = rn.save_notify_state(
+            full_entries,
+            baseline_initialized=True,
+            state_file=self.state_file,
+            now_epoch=self.now,
+        )
+        self.assertLessEqual(os.path.getsize(saved_path), rn.MAX_STATE_BYTES)
+        loaded = rn.load_notify_state(state_file=self.state_file)
+        # 最新一筆必須保留，最舊一筆應被優先淘汰
+        self.assertIn(rn._hash_token("full-0", 24), loaded.entries)
+        self.assertNotIn(rn._hash_token("full-2499", 24), loaded.entries)
+
+    def test_unchanged_restart_does_not_alert_again_after_idle_grace(self) -> None:
+        """回歸 P2：t=5s 觸發 SERVER_RESTART 後，同一份未變動對話於 t=301s 不得補發 PAUSED_UNSTARTED。"""
+        calls: list[tuple[str, str]] = []
+        rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            now_fn=lambda: self.now,
+            notify_fn=lambda t, b: (calls.append((t, b)) or (True, "sent")),
+        )
+        _write_transcript(
+            self.brain,
+            "synth-restart-only",
+            [
+                {
+                    "type": "SYSTEM_MESSAGE",
+                    "source": "SYSTEM",
+                    "status": "DONE",
+                    "step_index": 1,
+                    "created_at": _iso_utc(self.now + 1),
+                    "content": "[Message] sender=system content=[Notice] All your background tasks have been stopped due to server restart.",
+                }
+            ],
+            mtime=self.now + 1,
+        )
+        first = rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            now_fn=lambda: self.now + 5,
+            notify_fn=lambda t, b: (calls.append((t, b)) or (True, "sent")),
+        )
+        self.assertEqual(first["counts_by_kind"], {"SERVER_RESTART": 1})
+
+        later = rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            now_fn=lambda: self.now + 301,
+            notify_fn=lambda t, b: (calls.append((t, b)) or (True, "sent")),
+        )
+        self.assertEqual(later["new_alert_count"], 0)
+        self.assertEqual(len(calls), 1)
+
+    def test_truncated_reactivated_parent_is_not_suppressed(self) -> None:
+        """回歸 P2：交棒後使用者重新發言被超過 tail_bytes 的工具輸出推出尾端時，不得誤判為仍被取代。"""
+        rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            now_fn=lambda: self.now,
+            notify_fn=lambda t, b: (True, "sent"),
+        )
+        _write_transcript(
+            self.brain,
+            "synth-trunc-child",
+            [{"type": "PLANNER_RESPONSE", "status": "DONE", "step_index": 1, "content": "done"}],
+            mtime=self.now - 500,
+        )
+        _write_anchor_json(
+            self.anchors,
+            ".relays",
+            "relay-trunc.json",
+            {
+                "source_cid": "synth-trunc-parent",
+                "spawned_cid": "synth-trunc-child",
+                "operation_id": "op-trunc-1",
+                "created_at": self.now - 600,
+            },
+        )
+        _write_transcript(
+            self.brain,
+            "synth-trunc-parent",
+            [
+                {"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": _iso_utc(self.now - 400), "content": "resume work"},
+                {"type": "GENERIC", "status": "DONE", "step_index": 10, "content": "z" * 6000},
+                {"type": "GENERIC", "status": "ERROR", "step_index": 11, "content": "failed"},
+            ],
+            mtime=self.now - 300,
+        )
+        res = rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            tail_bytes=4096,
+            now_fn=lambda: self.now,
+            notify_fn=lambda t, b: (True, "sent"),
+        )
+        self.assertEqual(res["counts_by_kind"], {"PAUSED_INTERRUPTED": 1})
+
+    def test_empty_transcript_for_unparked_relay_child_alerts_unstarted(self) -> None:
+        """回歸 P2：未停放的 idle relay 子對話若已有 0-byte transcript.jsonl，逾寬限期仍須提醒 PAUSED_UNSTARTED。"""
+        rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            now_fn=lambda: self.now,
+            notify_fn=lambda t, b: (True, "sent"),
+        )
+        _write_transcript(
+            self.brain,
+            "synth-empty-src",
+            [{"type": "PLANNER_RESPONSE", "status": "DONE", "step_index": 1, "content": "handoff"}],
+            mtime=self.now - 500,
+        )
+        _write_anchor_json(
+            self.anchors,
+            ".relays",
+            "relay-empty-child.json",
+            {
+                "source_cid": "synth-empty-src",
+                "spawned_cid": "synth-empty-child",
+                "operation_id": "op-empty-1",
+                "created_at": self.now - 500,
+            },
+        )
+        log_dir = os.path.join(self.brain, "synth-empty-child", ".system_generated", "logs")
+        os.makedirs(log_dir, exist_ok=True)
+        empty_tf = os.path.join(log_dir, "transcript.jsonl")
+        with open(empty_tf, "w", encoding="utf-8"):
+            pass
+        os.utime(empty_tf, (self.now - 500, self.now - 500))
+
+        res = rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            now_fn=lambda: self.now,
+            notify_fn=lambda t, b: (True, "sent"),
+        )
+        self.assertEqual(res["counts_by_kind"], {"PAUSED_UNSTARTED": 1})
 
 
 if __name__ == "__main__":
