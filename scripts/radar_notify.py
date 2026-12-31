@@ -7,8 +7,13 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 from dataclasses import dataclass
 import errno
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 import hashlib
 import json
 import math
@@ -19,7 +24,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 import unicodedata
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -81,6 +86,7 @@ class LoadedNotifyState:
     entries: Dict[str, Dict[str, Any]]
     corrupt_recovered: bool = False
     warning: str = ""
+    evicted_through_epoch: float = 0.0
 
 
 def _hash_token(raw: str, length: int = 24) -> str:
@@ -129,9 +135,25 @@ def _resolve_notify_state_file(explicit_path: Optional[str] = None) -> str:
     return resolved
 
 
+def _try_parse_state_epoch(value: Any) -> Optional[float]:
+    """解析狀態檔時間戳；拒絕 bool、非數值、NaN/Inf 與超大整數溢位。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        fval = float(value)
+    except OverflowError:
+        return None
+    if not math.isfinite(fval):
+        return None
+    return round(fval, 3)
+
+
 def _sanitize_state_entry(raw: Any) -> Optional[Dict[str, Any]]:
     """僅保留雜湊鍵與數值時間戳白名單欄位，防止任何非預期欄位混入狀態檔。"""
     if not isinstance(raw, dict):
+        return None
+    parsed_mtime = _try_parse_state_epoch(raw.get("mtime", 0.0))
+    if parsed_mtime is None:
         return None
     state_key = raw.get("state_key")
     restart_key = raw.get("restart_key")
@@ -140,7 +162,7 @@ def _sanitize_state_entry(raw: Any) -> Optional[Dict[str, Any]]:
         "state_key": state_key if isinstance(state_key, str) else "",
         "restart_key": restart_key if isinstance(restart_key, str) else "",
         "pending_op_key": pending_op_key if isinstance(pending_op_key, str) else "",
-        "mtime": _sanitize_epoch(raw.get("mtime", 0.0)),
+        "mtime": parsed_mtime,
     }
 
 
@@ -149,25 +171,33 @@ def _encode_state_payload(
     *,
     baseline_initialized: bool,
     now_epoch: float,
+    evicted_through_epoch: float = 0.0,
 ) -> bytes:
-    payload = {
+    payload: Dict[str, Any] = {
         "version": NOTIFY_SCHEMA_VERSION,
         "updated_epoch": _sanitize_epoch(now_epoch),
         "baseline_initialized": bool(baseline_initialized),
         "notified_events": {k: entries[k] for k in sorted(entries.keys())},
     }
+    clean_watermark = _sanitize_epoch(evicted_through_epoch)
+    if clean_watermark > 0.0:
+        payload["evicted_through_epoch"] = clean_watermark
     return (json.dumps(payload, ensure_ascii=False, allow_nan=False, indent=2) + "\n").encode("utf-8")
 
 
-def _prune_entries(
+def _prune_entries_with_watermark(
     entries: Dict[str, Dict[str, Any]],
     now_epoch: float,
     *,
+    retention_sec: float = RETENTION_SECONDS,
     max_bytes: int = MAX_STATE_BYTES,
     baseline_initialized: bool = True,
-) -> Dict[str, Dict[str, Any]]:
-    """同時依保存期限、筆數上限與序列化位元組預算修剪舊紀錄，防止觸頂後寫入失敗造成重複通知。"""
-    cutoff = max(0.0, now_epoch - RETENTION_SECONDS)
+    prev_evicted_through_epoch: float = 0.0,
+) -> Tuple[Dict[str, Dict[str, Any]], float]:
+    """依保存期限、筆數上限與序列化位元組預算修剪舊紀錄，並以水位線防止容量淘汰後重複提醒。"""
+    eff_retention = max(RETENTION_SECONDS, _sanitize_epoch(retention_sec))
+    cutoff = max(0.0, now_epoch - eff_retention)
+    base_watermark = _sanitize_epoch(prev_evicted_through_epoch)
     kept = [
         (k, v)
         for k, v in entries.items()
@@ -177,23 +207,65 @@ def _prune_entries(
         and _sanitize_epoch(v.get("mtime", 0.0)) >= cutoff
     ]
     kept.sort(key=lambda pair: (-_sanitize_epoch(pair[1].get("mtime", 0.0)), pair[0]))
-    capped = kept[:MAX_STATE_ENTRIES]
-    candidate = {k: v for k, v in capped}
-    if len(_encode_state_payload(candidate, baseline_initialized=baseline_initialized, now_epoch=now_epoch)) <= max_bytes:
-        return candidate
+
+    def _watermark_for(keep_count: int) -> float:
+        if keep_count >= len(kept):
+            return base_watermark
+        dropped_max = max(_sanitize_epoch(v.get("mtime", 0.0)) for _, v in kept[keep_count:])
+        return max(base_watermark, dropped_max)
+
+    hi = min(len(kept), MAX_STATE_ENTRIES)
+    full_wm = _watermark_for(hi)
+    candidate = {k: v for k, v in kept[:hi]}
+    if (
+        len(
+            _encode_state_payload(
+                candidate,
+                baseline_initialized=baseline_initialized,
+                now_epoch=now_epoch,
+                evicted_through_epoch=full_wm,
+            )
+        )
+        <= max_bytes
+    ):
+        return candidate, full_wm
+
     lo = 0
-    hi = len(capped)
     best: Dict[str, Dict[str, Any]] = {}
+    best_wm = _watermark_for(0)
     while lo <= hi:
         mid = (lo + hi) // 2
-        trial = {k: v for k, v in capped[:mid]}
-        encoded = _encode_state_payload(trial, baseline_initialized=baseline_initialized, now_epoch=now_epoch)
+        trial = {k: v for k, v in kept[:mid]}
+        trial_wm = _watermark_for(mid)
+        encoded = _encode_state_payload(
+            trial,
+            baseline_initialized=baseline_initialized,
+            now_epoch=now_epoch,
+            evicted_through_epoch=trial_wm,
+        )
         if len(encoded) <= max_bytes:
             best = trial
+            best_wm = trial_wm
             lo = mid + 1
         else:
             hi = mid - 1
-    return best
+    return best, best_wm
+
+
+def _prune_entries(
+    entries: Dict[str, Dict[str, Any]],
+    now_epoch: float,
+    *,
+    max_bytes: int = MAX_STATE_BYTES,
+    baseline_initialized: bool = True,
+) -> Dict[str, Dict[str, Any]]:
+    pruned, _ = _prune_entries_with_watermark(
+        entries,
+        now_epoch,
+        max_bytes=max_bytes,
+        baseline_initialized=baseline_initialized,
+    )
+    return pruned
 
 
 def load_notify_state(state_file: Optional[str] = None) -> LoadedNotifyState:
@@ -262,6 +334,17 @@ def load_notify_state(state_file: Optional[str] = None) -> LoadedNotifyState:
             warning="Previous notify state had invalid schema and baseline was reset.",
         )
 
+    updated_epoch = _try_parse_state_epoch(parsed.get("updated_epoch", 0.0))
+    evicted_through_epoch = _try_parse_state_epoch(parsed.get("evicted_through_epoch", 0.0))
+    if updated_epoch is None or evicted_through_epoch is None:
+        return LoadedNotifyState(
+            baseline_initialized=False,
+            updated_epoch=0.0,
+            entries={},
+            corrupt_recovered=True,
+            warning="Previous notify state had overflowing or invalid timestamp and baseline was reset.",
+        )
+
     entries: Dict[str, Dict[str, Any]] = {}
     for raw_key, raw_val in parsed["notified_events"].items():
         if (
@@ -270,13 +353,21 @@ def load_notify_state(state_file: Optional[str] = None) -> LoadedNotifyState:
             and all(ch in "0123456789abcdef" for ch in raw_key)
         ):
             sanitized = _sanitize_state_entry(raw_val)
-            if sanitized is not None:
-                entries[raw_key] = sanitized
+            if sanitized is None:
+                return LoadedNotifyState(
+                    baseline_initialized=False,
+                    updated_epoch=0.0,
+                    entries={},
+                    corrupt_recovered=True,
+                    warning="Previous notify state had overflowing or invalid entry timestamp and baseline was reset.",
+                )
+            entries[raw_key] = sanitized
 
     return LoadedNotifyState(
         baseline_initialized=bool(parsed.get("baseline_initialized", False)),
-        updated_epoch=_sanitize_epoch(parsed.get("updated_epoch", 0.0)),
+        updated_epoch=updated_epoch,
         entries=entries,
+        evicted_through_epoch=max(0.0, evicted_through_epoch),
     )
 
 
@@ -286,6 +377,8 @@ def save_notify_state(
     baseline_initialized: bool = True,
     state_file: Optional[str] = None,
     now_epoch: Optional[float] = None,
+    retention_sec: float = RETENTION_SECONDS,
+    evicted_through_epoch: float = 0.0,
 ) -> str:
     """以同目錄 mkstemp + chmod 0o600 + fsync + os.replace() 原子保存雜湊去重狀態。"""
     target_path = _resolve_notify_state_file(state_file)
@@ -310,8 +403,20 @@ def save_notify_state(
         _validate_existing_regular_file(existing_st, target_path)
 
     eff_now = _sanitize_epoch(time.time() if now_epoch is None else now_epoch)
-    pruned = _prune_entries(entries, eff_now, max_bytes=MAX_STATE_BYTES, baseline_initialized=baseline_initialized)
-    encoded = _encode_state_payload(pruned, baseline_initialized=baseline_initialized, now_epoch=eff_now)
+    pruned, eff_watermark = _prune_entries_with_watermark(
+        entries,
+        eff_now,
+        retention_sec=retention_sec,
+        max_bytes=MAX_STATE_BYTES,
+        baseline_initialized=baseline_initialized,
+        prev_evicted_through_epoch=evicted_through_epoch,
+    )
+    encoded = _encode_state_payload(
+        pruned,
+        baseline_initialized=baseline_initialized,
+        now_epoch=eff_now,
+        evicted_through_epoch=eff_watermark,
+    )
     if len(encoded) > MAX_STATE_BYTES:
         raise SnapshotStateError(
             f"Notify state payload ({len(encoded)} bytes) exceeds {MAX_STATE_BYTES} bytes limit: {target_path}"
@@ -662,7 +767,8 @@ def _compute_diff_and_next_state(
     current_events: Dict[str, DetectedSessionEvent],
     *,
     now_epoch: float,
-) -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Any]], bool]:
+    retention_sec: float = RETENTION_SECONDS,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Any]], bool, float]:
     """比對前次已通知鍵值與本次掃描結果；已復原對話清除 state_key 但保留 restart_key 避免舊重啟訊息重複洗版。"""
     next_entries: Dict[str, Dict[str, Any]] = {k: dict(v) for k, v in prev_state.entries.items()}
     new_alerts: List[Dict[str, Any]] = []
@@ -670,6 +776,14 @@ def _compute_diff_and_next_state(
 
     for cid_hash in sorted(current_events.keys()):
         ev = current_events[cid_hash]
+        if (
+            prev_state.baseline_initialized
+            and cid_hash not in prev_state.entries
+            and prev_state.evicted_through_epoch > 0.0
+            and ev.mtime <= prev_state.evicted_through_epoch
+        ):
+            # 已於前次因筆數或位元組上限被淘汰且未再更新的舊對話，避免重複提醒與反覆擠出其他紀錄
+            continue
         prev = prev_state.entries.get(cid_hash, {})
         prev_state_key = str(prev.get("state_key") or "")
         prev_restart_key = str(prev.get("restart_key") or "")
@@ -731,10 +845,19 @@ def _compute_diff_and_next_state(
             state_changed = True
         next_entries[cid_hash] = updated_entry
 
-    pruned_entries = _prune_entries(next_entries, now_epoch)
-    if set(pruned_entries.keys()) != set(prev_state.entries.keys()):
+    pruned_entries, eff_watermark = _prune_entries_with_watermark(
+        next_entries,
+        now_epoch,
+        retention_sec=retention_sec,
+        baseline_initialized=True,
+        prev_evicted_through_epoch=prev_state.evicted_through_epoch,
+    )
+    if (
+        set(pruned_entries.keys()) != set(prev_state.entries.keys())
+        or eff_watermark > prev_state.evicted_through_epoch
+    ):
         state_changed = True
-    return new_alerts, pruned_entries, state_changed
+    return new_alerts, pruned_entries, state_changed, eff_watermark
 
 
 def format_notification_body(alerts: Sequence[Dict[str, Any]]) -> str:
@@ -848,6 +971,46 @@ def _normalize_argv(argv: Optional[Sequence[str]]) -> List[str]:
     return out
 
 
+@contextlib.contextmanager
+def _notify_transaction_lock(state_file: Optional[str], *, enabled: bool) -> Iterator[None]:
+    """以排他 flock 序列化讀取、偵測、通知與寫回流程；dry-run 模式嚴格不建立或觸碰鎖檔。"""
+    if not enabled or fcntl is None:
+        yield
+        return
+    target_path = _resolve_notify_state_file(state_file)
+    parent_dir = os.path.dirname(target_path) or "."
+    default_parent = os.path.dirname(os.path.abspath(os.path.expanduser(DEFAULT_NOTIFY_STATE_FILE)))
+    lock_path = f"{target_path}.lock"
+    try:
+        if os.path.abspath(parent_dir) == default_parent and os.path.lexists(parent_dir):
+            if stat.S_ISLNK(os.lstat(parent_dir).st_mode):
+                raise SnapshotStateError(f"Refusing symlink default anchor directory: {parent_dir}")
+        os.makedirs(parent_dir, mode=0o700, exist_ok=True)
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(lock_path, flags, 0o600)
+    except SnapshotStateError:
+        raise
+    except OSError as exc:
+        if exc.errno == getattr(errno, "ELOOP", None):
+            raise SnapshotStateError(f"Refusing symlink notify lock path: {lock_path}") from exc
+        raise SnapshotStateError(f"Cannot open notify lock {lock_path}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        _validate_existing_regular_file(st, lock_path)
+        os.chmod(lock_path, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    except SnapshotStateError:
+        raise
+    except OSError as exc:
+        raise SnapshotStateError(f"Cannot lock notify state {lock_path}: {exc}") from exc
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
 def run_once(
     *,
     brain_dir: str,
@@ -863,51 +1026,76 @@ def run_once(
     """執行單次唯讀偵測、去重與（非 dry-run 且有新異常時）通知。"""
     eff_now = _sanitize_epoch((time.time if now_fn is None else now_fn)())
     eff_notify = send_macos_notification if notify_fn is None else notify_fn
-    prev_state = load_notify_state(state_file=state_file)
-    current_events, elapsed_ms = scan_local_events(
-        brain_dir=brain_dir,
-        anchor_dir=anchor_dir,
-        now_epoch=eff_now,
-        max_age_hours=max_age_hours,
-        min_idle_sec=min_idle_sec,
-        tail_bytes=tail_bytes,
-    )
-    new_alerts, next_entries, state_changed = _compute_diff_and_next_state(
-        prev_state,
-        current_events,
-        now_epoch=eff_now,
-    )
+    retention_sec = max(RETENTION_SECONDS, max_age_hours * 3600.0)
 
-    counts_by_kind: Dict[str, int] = {}
-    for al in new_alerts:
-        k = str(al.get("kind") or "")
-        counts_by_kind[k] = counts_by_kind.get(k, 0) + 1
+    with _notify_transaction_lock(state_file, enabled=not dry_run):
+        prev_state = load_notify_state(state_file=state_file)
+        current_events, elapsed_ms = scan_local_events(
+            brain_dir=brain_dir,
+            anchor_dir=anchor_dir,
+            now_epoch=eff_now,
+            max_age_hours=max_age_hours,
+            min_idle_sec=min_idle_sec,
+            tail_bytes=tail_bytes,
+        )
+        new_alerts, next_entries, state_changed, eff_watermark = _compute_diff_and_next_state(
+            prev_state,
+            current_events,
+            now_epoch=eff_now,
+            retention_sec=retention_sec,
+        )
 
-    notify_status = "none"
-    notified = False
-    state_updated = False
-    event_label = "no_new_alerts"
+        counts_by_kind: Dict[str, int] = {}
+        for al in new_alerts:
+            k = str(al.get("kind") or "")
+            counts_by_kind[k] = counts_by_kind.get(k, 0) + 1
 
-    if not prev_state.baseline_initialized:
-        event_label = "baseline_initialized"
-        if not dry_run:
-            save_notify_state(next_entries, baseline_initialized=True, state_file=state_file, now_epoch=eff_now)
-            state_updated = True
-    elif new_alerts:
-        event_label = "new_alerts"
-        body = format_notification_body(new_alerts)
-        if dry_run:
-            notify_status = "dry_run"
-        else:
-            ok, notify_status = eff_notify(NOTIFICATION_TITLE, body)
-            notified = bool(ok)
-            # 僅於系統通知成功送達時推進去重狀態，避免暫時性失敗導致漏報
-            if ok:
-                save_notify_state(next_entries, baseline_initialized=True, state_file=state_file, now_epoch=eff_now)
+        notify_status = "none"
+        notified = False
+        state_updated = False
+        event_label = "no_new_alerts"
+
+        if not prev_state.baseline_initialized:
+            event_label = "baseline_initialized"
+            if not dry_run:
+                save_notify_state(
+                    next_entries,
+                    baseline_initialized=True,
+                    state_file=state_file,
+                    now_epoch=eff_now,
+                    retention_sec=retention_sec,
+                    evicted_through_epoch=eff_watermark,
+                )
                 state_updated = True
-    elif state_changed and not dry_run:
-        save_notify_state(next_entries, baseline_initialized=True, state_file=state_file, now_epoch=eff_now)
-        state_updated = True
+        elif new_alerts:
+            event_label = "new_alerts"
+            body = format_notification_body(new_alerts)
+            if dry_run:
+                notify_status = "dry_run"
+            else:
+                ok, notify_status = eff_notify(NOTIFICATION_TITLE, body)
+                notified = bool(ok)
+                # 僅於系統通知成功送達時推進去重狀態，避免暫時性失敗導致漏報
+                if ok:
+                    save_notify_state(
+                        next_entries,
+                        baseline_initialized=True,
+                        state_file=state_file,
+                        now_epoch=eff_now,
+                        retention_sec=retention_sec,
+                        evicted_through_epoch=eff_watermark,
+                    )
+                    state_updated = True
+        elif state_changed and not dry_run:
+            save_notify_state(
+                next_entries,
+                baseline_initialized=True,
+                state_file=state_file,
+                now_epoch=eff_now,
+                retention_sec=retention_sec,
+                evicted_through_epoch=eff_watermark,
+            )
+            state_updated = True
 
     result: Dict[str, Any] = {
         "ok": True,

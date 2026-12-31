@@ -754,6 +754,7 @@ def effective_supersession_epoch(
     active_cids: Optional[Set[str]] = None,
     transcript_cache: Optional[Dict[str, TranscriptSummary]] = None,
     max_epoch: Optional[float] = None,
+    inspect_fn: Any = None,
 ) -> float:
     """
     計算父對話被子對話接棒的有效時間點：取交棒時間與子對話最新使用者發言時間的較大值。
@@ -773,7 +774,8 @@ def effective_supersession_epoch(
         if transcript_cache is not None and dst in transcript_cache:
             child_info = transcript_cache[dst]
         else:
-            child_info = inspect_transcript(brain_dir, dst)
+            reader = inspect_transcript if inspect_fn is None else inspect_fn
+            child_info = reader(brain_dir, dst)
             if transcript_cache is not None:
                 transcript_cache[dst] = child_info
         child_epoch = _finite_epoch(child_info.last_user_epoch)

@@ -16,6 +16,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -1189,6 +1190,187 @@ class RadarNotifyTests(unittest.TestCase):
         )
         self.assertEqual(r2["new_alert_count"], 0)
         self.assertEqual(len(calls), 1)
+
+    def test_overflowing_json_epoch_triggers_corrupt_recovery(self) -> None:
+        """回歸 CodeRabbit：狀態檔內含 10**400 溢位整數時間戳（頂層或項目 mtime）時須安全回復基準而非拋出 OverflowError。"""
+        big_int = 10**400
+        key = rn._hash_token("overflow-synth", 24)
+        for payload in (
+            f'{{"version":1,"updated_epoch":{big_int},"baseline_initialized":true,"notified_events":{{}}}}',
+            f'{{"version":1,"updated_epoch":1700000000,"baseline_initialized":true,"notified_events":{{"{key}":{{"state_key":"s","restart_key":"","pending_op_key":"","mtime":{big_int}}}}}}}',
+        ):
+            with open(self.state_file, "w", encoding="utf-8") as f:
+                f.write(payload)
+            os.chmod(self.state_file, 0o600)
+            res = rn.run_once(
+                brain_dir=self.brain,
+                anchor_dir=self.anchors,
+                state_file=self.state_file,
+                now_fn=lambda: self.now,
+                notify_fn=lambda t, b: (True, "sent"),
+            )
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["corrupt_recovered"])
+            self.assertEqual(res["event"], "baseline_initialized")
+
+    def test_oversized_terminal_system_restart_triggers_immediate_alert(self) -> None:
+        """回歸 CodeRabbit：超過 tail_bytes 的終端 SYSTEM_MESSAGE 重啟事件亦須走共用分類器並立即觸發 SERVER_RESTART。"""
+        rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            now_fn=lambda: self.now,
+            notify_fn=lambda t, b: (True, "sent"),
+        )
+        _write_transcript(
+            self.brain,
+            "synth-oversized-restart",
+            [
+                {"type": "PLANNER_RESPONSE", "status": "DONE", "step_index": 1, "content": "ok"},
+                {
+                    "type": "SYSTEM_MESSAGE",
+                    "source": "SYSTEM",
+                    "status": "DONE",
+                    "step_index": 2,
+                    "created_at": _iso_utc(self.now - 5),
+                    "content": "stopped due to server restart " + ("x" * 300_000),
+                },
+            ],
+            mtime=self.now - 5,
+        )
+        res = rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            now_fn=lambda: self.now,
+            notify_fn=lambda t, b: (True, "sent"),
+        )
+        self.assertEqual(res["counts_by_kind"], {"SERVER_RESTART": 1})
+        self.assertTrue(res["alerts"][0]["active"])
+
+    def test_retention_follows_max_age_and_byte_cap_eviction_does_not_realert(self) -> None:
+        """回歸 CodeRabbit：長 --max-age-hours 舊紀錄不得被 30 天保留期提前淘汰，且容量淘汰後重複掃描不得重發警報。"""
+        old_mtime = self.now - 31 * 86400.0
+        _write_transcript(
+            self.brain,
+            "synth-old-31d",
+            [
+                {"type": "PLANNER_RESPONSE", "status": "DONE", "step_index": 1, "content": "ok"},
+                {"type": "GENERIC", "status": "ERROR", "step_index": 2, "content": "boom"},
+            ],
+            mtime=old_mtime,
+        )
+        r_init = rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            max_age_hours=8760.0,
+            now_fn=lambda: self.now,
+            notify_fn=lambda t, b: (True, "sent"),
+        )
+        self.assertEqual(r_init["event"], "baseline_initialized")
+        self.assertEqual(r_init["tracked_count"], 1)
+        r_repeat = rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            max_age_hours=8760.0,
+            now_fn=lambda: self.now,
+            notify_fn=lambda t, b: (True, "sent"),
+        )
+        self.assertEqual(r_repeat["new_alert_count"], 0)
+
+        # 容量淘汰水位線：已超過 512 KiB 被淘汰的舊事件不應在下次掃描重新觸發提醒
+        full_entries: dict[str, dict[str, object]] = {}
+        for idx in range(2500):
+            full_entries[rn._hash_token(f"wm-{idx}", 24)] = {
+                "state_key": f"PAUSED_INTERRUPTED:{rn._hash_token(f's-{idx}', 16)}",
+                "restart_key": rn._hash_token(f"r-{idx}", 16),
+                "pending_op_key": f"{rn._hash_token(f'p-{idx}', 16)}:prepared",
+                "mtime": self.now - idx - 100,
+            }
+        rn.save_notify_state(
+            full_entries,
+            baseline_initialized=True,
+            state_file=self.state_file,
+            now_epoch=self.now,
+        )
+        loaded = rn.load_notify_state(state_file=self.state_file)
+        self.assertGreater(loaded.evicted_through_epoch, 0.0)
+        evicted_ev = rn.DetectedSessionEvent(
+            cid_hash=rn._hash_token("wm-2499", 24),
+            state_kind="PAUSED_INTERRUPTED",
+            state_key=f"PAUSED_INTERRUPTED:{rn._hash_token('s-2499', 16)}",
+            mtime=self.now - 2499 - 100,
+        )
+        alerts, _, _, wm = rn._compute_diff_and_next_state(
+            loaded,
+            {evicted_ev.cid_hash: evicted_ev},
+            now_epoch=self.now,
+        )
+        self.assertEqual(alerts, [])
+        self.assertEqual(wm, loaded.evicted_through_epoch)
+
+    def test_concurrent_run_once_serializes_delivery_and_dry_run_skips_lockfile(self) -> None:
+        """回歸 CodeRabbit：並發執行 run_once 時須由排他鎖序列化避免重複通知；--dry-run 不得建立鎖檔。"""
+        lock_path = f"{self.state_file}.lock"
+        rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            dry_run=True,
+            now_fn=lambda: self.now,
+            notify_fn=lambda t, b: (True, "sent"),
+        )
+        self.assertFalse(os.path.exists(lock_path))
+
+        rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            now_fn=lambda: self.now,
+            notify_fn=lambda t, b: (True, "sent"),
+        )
+        _write_transcript(
+            self.brain,
+            "synth-concurrent-001",
+            [
+                {"type": "PLANNER_RESPONSE", "status": "DONE", "step_index": 1, "content": "ok"},
+                {"type": "GENERIC", "status": "ERROR", "step_index": 2, "content": "err"},
+            ],
+            mtime=self.now - 300,
+        )
+        calls: list[tuple[str, str]] = []
+        calls_lock = threading.Lock()
+        barrier = threading.Barrier(2)
+
+        def _slow_notify(title: str, body: str) -> tuple[bool, str]:
+            with calls_lock:
+                calls.append((title, body))
+            return True, "sent"
+
+        results: list[dict[str, object]] = []
+
+        def _worker() -> None:
+            barrier.wait()
+            res = rn.run_once(
+                brain_dir=self.brain,
+                anchor_dir=self.anchors,
+                state_file=self.state_file,
+                now_fn=lambda: self.now,
+                notify_fn=_slow_notify,
+            )
+            with calls_lock:
+                results.append(res)
+
+        t1 = threading.Thread(target=_worker)
+        t2 = threading.Thread(target=_worker)
+        t1.start()
+        t2.start()
+        t1.join(timeout=10)
+        t2.join(timeout=10)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(sum(int(r["new_alert_count"]) for r in results), 1)
 
 
 if __name__ == "__main__":

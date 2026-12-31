@@ -307,6 +307,7 @@ def archive_after_stop_worker(
         child,
         source_cid=src,
         max_epoch=max_epoch,
+        inspect_fn=inspect_transcript,
     )
     if eff_ts <= 0:
         return {"ok": False, "reason": "MISSING_SUPERSESSION_TIMESTAMP"}
@@ -555,6 +556,7 @@ def _best_supersession_target(
             active_cids=active_cids,
             transcript_cache=transcript_cache,
             max_epoch=max_epoch,
+            inspect_fn=inspect_transcript,
         )
         if (eff, sup_ts, dst) > (best_eff, best_sup, best_dst):
             best_eff = eff
@@ -954,6 +956,7 @@ def find_superseded_conversations(
                 active_cids=active_cids,
                 transcript_cache=transcript_cache,
                 max_epoch=max_epoch,
+                inspect_fn=inspect_transcript,
             )
             # 若 tip 時間戳被判定為未來偏差（tip_ts > 0 但 eff_tip_ts == 0），一律 fail-closed 不得封存兄弟節點；
             # 若使用者在終端葉節點之後又回到舊兄弟節點發言，同樣保留不封存。
@@ -1190,6 +1193,7 @@ def audit_sessions(
                     active_cids=active_cids,
                     transcript_cache=transcript_cache,
                     max_epoch=max_epoch,
+                    inspect_fn=inspect_transcript,
                 )
                 if (eff_tip_ts > 0 or tip_ts <= 0) and ts_info.last_user_epoch <= (eff_tip_ts + 10.0):
                     stats["superseded_skipped"] += 1
