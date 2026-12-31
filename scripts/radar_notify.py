@@ -13,7 +13,6 @@ import hashlib
 import json
 import math
 import os
-import re
 import shutil
 import stat
 import subprocess
@@ -30,8 +29,10 @@ if _SCRIPT_DIR not in sys.path:
 from radar_rpc import _finite_epoch, parse_iso_epoch  # noqa: E402
 from radar_transcript import (  # noqa: E402
     AnchorLineageStore,
+    TranscriptSummary,
     _has_active_target,
     classify_anchor_section5,
+    effective_supersession_epoch,
     load_anchor_store,
     read_anchor_section5,
 )
@@ -48,11 +49,6 @@ DEFAULT_MIN_IDLE_SEC = 120.0
 DEFAULT_TAIL_BYTES = 262144
 MAX_TAIL_BYTES = 4 * 1024 * 1024
 MAX_OVERSIZED_LINE_BACKSCAN = 4 * 1024 * 1024
-_OVERSIZED_TYPE_RE = re.compile(r'"type"\s*:\s*"([^"\\]+)"')
-_OVERSIZED_STATUS_RE = re.compile(r'"status"\s*:\s*"([^"\\]+)"')
-_OVERSIZED_STEP_RE = re.compile(r'"step_index"\s*:\s*(\d+)')
-_OVERSIZED_EMPTY_CONTENT_RE = re.compile(r'"content"\s*:\s*"\s*"(?=\s*[,}])')
-_OVERSIZED_HAS_CONTENT_KEY_RE = re.compile(r'"content"\s*:\s*"')
 MAX_STATE_BYTES = 512 * 1024
 MAX_STATE_ENTRIES = 5000
 RETENTION_SECONDS = 30 * 86400.0
@@ -534,7 +530,11 @@ def _read_transcript_tail(
         ):
             # 僅採信 SYSTEM_MESSAGE 且 source=SYSTEM，避免模型或工具回覆引用同一片語造成誤報
             step_val = obj.get("step_index")
-            step_part = str(step_val) if isinstance(step_val, int) and not isinstance(step_val, bool) else f"l{idx}"
+            step_part = (
+                str(step_val)
+                if isinstance(step_val, int) and not isinstance(step_val, bool)
+                else f"content:{_hash_token(content_str.strip(), 16)}"
+            )
             created_raw = obj.get("created_at") if isinstance(obj.get("created_at"), str) else ""
             last_restart_idx = idx
             last_restart_epoch = parse_iso_epoch(created_raw)
@@ -590,7 +590,7 @@ def _read_oversized_terminal_event_prefix(
     file_size: int,
     tail_start: int,
 ) -> Dict[str, Any]:
-    """對超過 tail_bytes 的終端 JSONL 事件執行有界向後搜尋，僅讀取行首 4 KiB 擷取關鍵欄位（失敗則 fail-closed）。"""
+    """對超過 tail_bytes 的終端 JSONL 事件執行有界向後搜尋並解析完整 JSON 行（上限 4 MiB，避免欄位順序導致誤判；失敗則 fail-closed）。"""
     chunk_size = 65536
     min_offset = max(0, tail_start - MAX_OVERSIZED_LINE_BACKSCAN)
     pos = tail_start
@@ -619,24 +619,27 @@ def _read_oversized_terminal_event_prefix(
     if line_start is None:
         return fallback
 
-    os.lseek(fd, line_start, os.SEEK_SET)
-    prefix_bytes = os.read(fd, 4096)
-    prefix = prefix_bytes.decode("utf-8", errors="replace")
-    type_m = _OVERSIZED_TYPE_RE.search(prefix)
-    if not type_m:
+    line_len = file_size - line_start
+    if line_len <= 0 or line_len > MAX_OVERSIZED_LINE_BACKSCAN:
         return fallback
-    status_m = _OVERSIZED_STATUS_RE.search(prefix)
-    step_m = _OVERSIZED_STEP_RE.search(prefix)
-    # 僅在明確看到空白 content 欄位時判定無內容；超大內容通常在行首後被截斷，不應誤判為空內容
-    has_content = not bool(_OVERSIZED_EMPTY_CONTENT_RE.search(prefix))
-    if not _OVERSIZED_HAS_CONTENT_KEY_RE.search(prefix) and not status_m:
-        has_content = False
-    return {
-        "type": type_m.group(1),
-        "status": status_m.group(1) if status_m else "",
-        "step_index": int(step_m.group(1)) if step_m else f"oversized:{file_size}",
-        "content": "present" if has_content else "",
-    }
+
+    os.lseek(fd, line_start, os.SEEK_SET)
+    chunks: List[bytes] = []
+    remaining = line_len
+    while remaining > 0:
+        chunk = os.read(fd, min(chunk_size, remaining))
+        if not chunk:
+            break
+        remaining -= len(chunk)
+        chunks.append(chunk)
+    raw_line = b"".join(chunks).decode("utf-8", errors="replace").strip()
+    if not raw_line:
+        return fallback
+    try:
+        parsed = json.loads(raw_line)
+    except (ValueError, RecursionError):
+        return fallback
+    return parsed if isinstance(parsed, dict) else fallback
 
 
 def _build_relay_edges(
@@ -670,9 +673,12 @@ def _is_superseded_by_relay(
     transcript_mtime: float = 0.0,
     active_cids: Optional[Set[str]] = None,
     relay_edges: Optional[Dict[str, List[Tuple[float, str]]]] = None,
+    brain_dir: str = "",
+    transcript_cache: Optional[Dict[str, TranscriptSummary]] = None,
 ) -> bool:
-    """檢查該對話是否已透過有效 relay 交棒給子對話；對純循環或截斷無可見使用者發言的對話採 fail-closed 不抑制。"""
+    """檢查該對話是否已透過有效 relay 交棒給子對話；共用 effective_supersession_epoch，對純循環或截斷無可見發言採 fail-closed 不抑制。"""
     edges = relay_edges if relay_edges is not None else _build_relay_edges(anchor_store, now_epoch=now_epoch)
+    max_epoch = now_epoch + FUTURE_SKEW_GRACE_SEC
     max_relay_ts = 0.0
     for ts, dst in edges.get(cid, ()):
         if active_cids is not None and not _has_active_target(
@@ -683,8 +689,21 @@ def _is_superseded_by_relay(
         ):
             # 純 sink 循環（例如 A -> B -> A）無循環外活躍目標，不可將成員全部隱藏而漏報中斷
             continue
-        if ts > max_relay_ts:
-            max_relay_ts = ts
+        eff_ts = (
+            effective_supersession_epoch(
+                brain_dir,
+                ts,
+                dst,
+                source_cid=cid,
+                active_cids=active_cids,
+                transcript_cache=transcript_cache,
+                max_epoch=max_epoch,
+            )
+            if brain_dir
+            else ts
+        )
+        if eff_ts > max_relay_ts:
+            max_relay_ts = eff_ts
     if max_relay_ts <= 0.0:
         return False
     if truncated and last_user_epoch <= 0.0 and transcript_mtime >= max_relay_ts:
@@ -725,6 +744,7 @@ def scan_local_events(
     events: Dict[str, DetectedSessionEvent] = {}
     scanned_cids: Set[str] = set()
     tail_candidates: List[Tuple[str, _TranscriptTailInfo]] = []
+    transcript_cache: Dict[str, TranscriptSummary] = {}
 
     if os.path.isdir(brain_dir):
         try:
@@ -764,6 +784,8 @@ def scan_local_events(
                 transcript_mtime=tail.mtime,
                 active_cids=active_cids,
                 relay_edges=relay_edges,
+                brain_dir=brain_dir,
+                transcript_cache=transcript_cache,
             ):
                 continue
 
@@ -835,6 +857,8 @@ def scan_local_events(
             now_epoch=now_epoch,
             active_cids=active_cids,
             relay_edges=relay_edges,
+            brain_dir=brain_dir,
+            transcript_cache=transcript_cache,
         ):
             continue
         op_ts = _finite_epoch(op.get("updated_at") or op.get("created_at"))
@@ -863,6 +887,8 @@ def scan_local_events(
             now_epoch=now_epoch,
             active_cids=active_cids,
             relay_edges=relay_edges,
+            brain_dir=brain_dir,
+            transcript_cache=transcript_cache,
         ):
             continue
         rel_ts = _finite_epoch(relay.get("created_at"))

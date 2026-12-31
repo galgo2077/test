@@ -93,6 +93,7 @@ from radar_transcript import (  # noqa: E402
     _SEC5_HEADING_RE,
     _has_active_target,
     classify_anchor_section5,
+    effective_supersession_epoch,
     extract_anchor_section5,
     extract_user_request_body,
     inspect_transcript,
@@ -218,46 +219,6 @@ def archive_conversation(
         conv = resp
     ann = _as_dict(conv.get("annotations"))
     return {"ok": bool(ann.get("archived", True)), "cid": target, "archived": True, "dry_run": False}
-
-
-def effective_supersession_epoch(
-    brain_dir: str,
-    relay_ts: float,
-    child_cid: str = "",
-    *,
-    source_cid: str = "",
-    active_cids: Optional[Set[str]] = None,
-    transcript_cache: Optional[Dict[str, TranscriptSummary]] = None,
-    max_epoch: Optional[float] = None,
-) -> float:
-    """
-    計算父對話被子對話接棒的有效時間點：取交棒時間與子對話最新使用者發言時間的較大值。
-    原因：若使用者先在父對話補問一題、之後才點擊進入子對話繼續，Compaction Guard 重用冪等 relay
-    時不會改寫 created_at；納入子對話最新使用者發言時間可避免誤判為 REACTIVATED_BY_USER 而漏封存，
-    同時若使用者後來又回到父對話發言（時間更新），仍安全保留不封存。
-    若指定 max_epoch，任何嚴重偏未來的時間戳皆 fail-closed 不得用來壓制父對話。
-    """
-    raw_relay_ts = _finite_epoch(relay_ts)
-    if max_epoch is not None and raw_relay_ts > max_epoch:
-        return 0.0
-    eff = raw_relay_ts
-    dst = (child_cid or "").strip()
-    src = (source_cid or "").strip()
-    # 阻擋自指接棒與已封存／不存在於活躍清單的子對話，避免誤讀過期磁碟紀錄而錯誤壓制父對話。
-    if dst and dst != "tag-successor" and dst != src and (active_cids is None or dst in active_cids):
-        if transcript_cache is not None and dst in transcript_cache:
-            child_info = transcript_cache[dst]
-        else:
-            child_info = inspect_transcript(brain_dir, dst)
-            if transcript_cache is not None:
-                transcript_cache[dst] = child_info
-        child_epoch = _finite_epoch(child_info.last_user_epoch)
-        # 子對話若因時鐘偏差出現未來時間戳，僅忽略該偏差值而不覆蓋正常的 relay_ts。
-        if max_epoch is not None and child_epoch > max_epoch:
-            child_epoch = 0.0
-        if child_epoch > eff:
-            eff = child_epoch
-    return eff
 
 
 def archive_after_stop_worker(

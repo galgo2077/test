@@ -1053,6 +1053,143 @@ class RadarNotifyTests(unittest.TestCase):
         )
         self.assertEqual(res["counts_by_kind"], {"PAUSED_INTERRUPTED": 2})
 
+    def test_idempotent_relay_parent_followup_superseded_by_child_activity(self) -> None:
+        """回歸 P1：冪等 relay 重用時，若父對話後續補問但子對話有更新的 USER_EXPLICIT 發言，父對話仍須判定已被接棒而不誤報中斷。"""
+        rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            now_fn=lambda: self.now,
+            notify_fn=lambda t, b: (True, "sent"),
+        )
+        relay_ts = self.now - 600
+        _write_anchor_json(
+            self.anchors,
+            ".relays",
+            "relay-idemp.json",
+            {
+                "source_cid": "synth-idemp-parent",
+                "spawned_cid": "synth-idemp-child",
+                "operation_id": "op-idemp-1",
+                "created_at": relay_ts,
+            },
+        )
+        _write_transcript(
+            self.brain,
+            "synth-idemp-parent",
+            [
+                {"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": _iso_utc(relay_ts + 50), "content": "follow up"},
+                {"type": "GENERIC", "status": "DONE", "step_index": 2, "content": "handoff"},
+            ],
+            mtime=relay_ts + 60,
+        )
+        _write_transcript(
+            self.brain,
+            "synth-idemp-child",
+            [
+                {"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": _iso_utc(relay_ts + 120), "content": "continue"},
+                {"type": "PLANNER_RESPONSE", "status": "DONE", "step_index": 1, "content": "finished"},
+            ],
+            mtime=relay_ts + 130,
+        )
+        res = rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            now_fn=lambda: self.now,
+            notify_fn=lambda t, b: (True, "sent"),
+        )
+        self.assertEqual(res["new_alert_count"], 0)
+
+    def test_oversized_done_event_with_content_before_status_stays_healthy(self) -> None:
+        """回歸 P2：超大終端事件即使 content 排在 status 前方（超過 4 KiB），仍須正確解析為 DONE 而非誤報中斷。"""
+        rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            now_fn=lambda: self.now,
+            notify_fn=lambda t, b: (True, "sent"),
+        )
+        log_dir = os.path.join(self.brain, "synth-oversized-order", ".system_generated", "logs")
+        os.makedirs(log_dir, exist_ok=True)
+        tf = os.path.join(log_dir, "transcript.jsonl")
+        # 刻意將 content 放在 status 之前（不經 sort_keys 重排）
+        big_line = (
+            '{"type":"PLANNER_RESPONSE","content":"'
+            + ("d" * 300_000)
+            + '","status":"DONE","step_index":2}\n'
+        )
+        with open(tf, "w", encoding="utf-8") as f:
+            f.write('{"type":"USER_INPUT","source":"USER_EXPLICIT","content":"go"}\n')
+            f.write(big_line)
+        os.utime(tf, (self.now - 300, self.now - 300))
+
+        res = rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            now_fn=lambda: self.now,
+            notify_fn=lambda t, b: (True, "sent"),
+        )
+        self.assertEqual(res["new_alert_count"], 0)
+
+    def test_restart_without_step_index_does_not_re_alert_when_tail_slides(self) -> None:
+        """回歸 P2：缺少 step_index 的重啟事件在後續輸出推進滑動 tail 視窗時，不得因相對行號改變而重複通知。"""
+        calls: list[tuple[str, str]] = []
+        rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            tail_bytes=2048,
+            now_fn=lambda: self.now,
+            notify_fn=lambda t, b: (calls.append((t, b)) or (True, "sent")),
+        )
+        ev1 = {
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": "a" * 900,
+        }
+        restart_no_step = {
+            "type": "SYSTEM_MESSAGE",
+            "source": "SYSTEM",
+            "status": "DONE",
+            "created_at": _iso_utc(self.now + 1),
+            "content": "[Message] sender=system content=[Notice] All your background tasks have been stopped due to server restart.",
+        }
+        _write_transcript(self.brain, "synth-slide-restart", [ev1, restart_no_step], mtime=self.now + 1)
+        r1 = rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            tail_bytes=2048,
+            now_fn=lambda: self.now + 5,
+            notify_fn=lambda t, b: (calls.append((t, b)) or (True, "sent")),
+        )
+        self.assertEqual(r1["counts_by_kind"], {"SERVER_RESTART": 1})
+
+        # 追加足以讓滑動視窗丟棄 ev1 的完成回覆，改變 restart_no_step 的相對 idx，但不應重複通知
+        _write_transcript(
+            self.brain,
+            "synth-slide-restart",
+            [
+                ev1,
+                {"type": "GENERIC", "status": "DONE", "content": "b" * 900},
+                restart_no_step,
+                {"type": "PLANNER_RESPONSE", "status": "DONE", "content": "c" * 300},
+            ],
+            mtime=self.now + 10,
+        )
+        r2 = rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            tail_bytes=2048,
+            now_fn=lambda: self.now + 20,
+            notify_fn=lambda t, b: (calls.append((t, b)) or (True, "sent")),
+        )
+        self.assertEqual(r2["new_alert_count"], 0)
+        self.assertEqual(len(calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
