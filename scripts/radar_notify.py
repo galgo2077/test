@@ -77,6 +77,7 @@ class DetectedSessionEvent:
     pending_op_key: str = ""
     idle_elapsed: bool = True
     mtime: float = 0.0
+    has_undated_signal: bool = False
 
 
 @dataclass
@@ -639,6 +640,7 @@ def scan_local_events(
             cid_hash = _hash_token(cid, length=24)
             restart_key = ""
             restart_active = False
+            restart_ts = 0.0
             if tail.last_restart_key:
                 restart_recent = (
                     tail.last_restart_epoch <= 0.0
@@ -647,11 +649,13 @@ def scan_local_events(
                 if restart_recent:
                     restart_key = tail.last_restart_key
                     restart_active = tail.restart_active
+                    restart_ts = tail.last_restart_epoch
 
             state_kind = ""
             state_key = ""
             idle_sec = now_epoch - tail.mtime
             incoming_relay = anchor_store.incoming_by_spawned.get(cid)
+            incoming_rel_ts = 0.0
             # 若已有確認的 active restart，即使尚未逾越 min_idle_sec 也先記錄當下 state_key，避免逾寬限期後對同一事件重複通知
             if idle_sec >= min_idle_sec or restart_active:
                 has_unstarted_transcript = (
@@ -664,6 +668,8 @@ def scan_local_events(
                     if not _is_parked_idle_anchor(incoming_relay):
                         state_kind = "PAUSED_UNSTARTED"
                         state_key = f"PAUSED_UNSTARTED:{_hash_token(f'{tail.size_bytes}:{tail.last_step_key}', 16)}"
+                        if isinstance(incoming_relay, dict):
+                            incoming_rel_ts = _finite_epoch(incoming_relay.get("created_at"))
                 elif tail.last_type and (
                     tail.last_type != "PLANNER_RESPONSE"
                     or tail.last_status != "DONE"
@@ -674,6 +680,7 @@ def scan_local_events(
                     state_key = f"PAUSED_INTERRUPTED:{_hash_token(raw_marker, 16)}"
 
             pending_op_key = ""
+            pending_op_ts = 0.0
             op = anchor_store.pending_ops_by_source.get(cid)
             if isinstance(op, dict):
                 op_ts = _finite_epoch(op.get("updated_at") or op.get("created_at"))
@@ -681,7 +688,14 @@ def scan_local_events(
                     op_id = str(op.get("operation_id") or "")
                     phase = str(op.get("phase") or "")
                     pending_op_key = f"{_hash_token(op_id, 16)}:{phase}"
+                    pending_op_ts = op_ts
 
+            # 納入待接力交易、重啟訊息與交接時間戳，避免較新外部事件附著於較舊健康 transcript 時被容量淘汰水位線誤壓制
+            event_mtime = max(tail.mtime, pending_op_ts, restart_ts, incoming_rel_ts)
+            has_undated_signal = bool(
+                (pending_op_key and pending_op_ts <= 0.0)
+                or (restart_key and restart_ts <= 0.0)
+            )
             events[cid_hash] = DetectedSessionEvent(
                 cid_hash=cid_hash,
                 state_kind=state_kind,
@@ -690,7 +704,8 @@ def scan_local_events(
                 restart_active=restart_active,
                 pending_op_key=pending_op_key,
                 idle_elapsed=(idle_sec >= min_idle_sec),
-                mtime=tail.mtime,
+                mtime=event_mtime,
+                has_undated_signal=has_undated_signal,
             )
 
     # 補齊尚無 transcript.jsonl 的待接力交易與未啟動交接續集（如剛建立但未啟動的 --mode idle）
@@ -780,9 +795,10 @@ def _compute_diff_and_next_state(
             prev_state.baseline_initialized
             and cid_hash not in prev_state.entries
             and prev_state.evicted_through_epoch > 0.0
+            and not ev.has_undated_signal
             and ev.mtime <= prev_state.evicted_through_epoch
         ):
-            # 已於前次因筆數或位元組上限被淘汰且未再更新的舊對話，避免重複提醒與反覆擠出其他紀錄
+            # 已於前次因筆數或位元組上限被淘汰且無更新訊號時間戳的舊對話，避免重複提醒與反覆擠出其他紀錄
             continue
         prev = prev_state.entries.get(cid_hash, {})
         prev_state_key = str(prev.get("state_key") or "")

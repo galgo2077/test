@@ -1311,6 +1311,36 @@ class RadarNotifyTests(unittest.TestCase):
         self.assertEqual(alerts, [])
         self.assertEqual(wm, loaded.evicted_through_epoch)
 
+        # 回歸 Codex P2：較舊健康 transcript 上新增的近期 pending_op 必須採用 op 時間戳而非被水位線誤壓制
+        _write_transcript(
+            self.brain,
+            "synth-old-healthy-with-new-op",
+            [
+                {"type": "PLANNER_RESPONSE", "status": "DONE", "step_index": 1, "content": "done"},
+            ],
+            mtime=loaded.evicted_through_epoch - 500,
+        )
+        ops_dir = os.path.join(self.anchors, ".operations")
+        os.makedirs(ops_dir, exist_ok=True)
+        with open(os.path.join(ops_dir, "cid-new-op.json"), "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "source_cid": "synth-old-healthy-with-new-op",
+                    "operation_id": "op-after-eviction",
+                    "phase": "prepared",
+                    "updated_at": _iso_utc(self.now - 180),
+                },
+                f,
+            )
+        r_new_op = rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            now_fn=lambda: self.now,
+            notify_fn=lambda t, b: (True, "sent"),
+        )
+        self.assertEqual(r_new_op["counts_by_kind"], {"PAUSED_PENDING_RELAY": 1})
+
     def test_concurrent_run_once_serializes_delivery_and_dry_run_skips_lockfile(self) -> None:
         """回歸 CodeRabbit：並發執行 run_once 時須由排他鎖序列化避免重複通知；--dry-run 不得建立鎖檔。"""
         lock_path = f"{self.state_file}.lock"
