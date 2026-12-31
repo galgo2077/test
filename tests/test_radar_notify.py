@@ -970,6 +970,89 @@ class RadarNotifyTests(unittest.TestCase):
         )
         self.assertEqual(res["counts_by_kind"], {"PAUSED_UNSTARTED": 1})
 
+    def test_oversized_final_error_event_triggers_paused_interrupted_and_oversized_done_stays_healthy(self) -> None:
+        """回歸 Round 3 P2：最後一筆 JSONL 事件超過 256 KiB tail 時仍須正確辨識 ERROR 與健康 DONE。"""
+        rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            now_fn=lambda: self.now,
+            notify_fn=lambda t, b: (True, "sent"),
+        )
+        _write_transcript(
+            self.brain,
+            "synth-oversized-err",
+            [
+                {"type": "PLANNER_RESPONSE", "status": "DONE", "step_index": 1, "content": "ok"},
+                {"type": "GENERIC", "status": "ERROR", "step_index": 2, "content": "e" * 300_000},
+            ],
+            mtime=self.now - 300,
+        )
+        _write_transcript(
+            self.brain,
+            "synth-oversized-done",
+            [
+                {"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": _iso_utc(self.now - 400), "content": "hi"},
+                {"type": "PLANNER_RESPONSE", "status": "DONE", "step_index": 2, "content": "d" * 300_000},
+            ],
+            mtime=self.now - 300,
+        )
+        res = rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            now_fn=lambda: self.now,
+            notify_fn=lambda t, b: (True, "sent"),
+        )
+        self.assertEqual(res["counts_by_kind"], {"PAUSED_INTERRUPTED": 1})
+
+    def test_sink_relay_cycle_preserves_interrupted_candidates(self) -> None:
+        """回歸 Round 3 P2：A -> B -> A 純循環 relay 無循環外活躍後代時，兩者皆不可被抑制。"""
+        rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            now_fn=lambda: self.now,
+            notify_fn=lambda t, b: (True, "sent"),
+        )
+        for cid in ("synth-cycle-a", "synth-cycle-b"):
+            _write_transcript(
+                self.brain,
+                cid,
+                [{"type": "GENERIC", "status": "ERROR", "step_index": 1, "content": "boom"}],
+                mtime=self.now - 400,
+            )
+        _write_anchor_json(
+            self.anchors,
+            ".relays",
+            "relay-a-to-b.json",
+            {
+                "source_cid": "synth-cycle-a",
+                "spawned_cid": "synth-cycle-b",
+                "operation_id": "op-cyc-1",
+                "created_at": self.now - 300,
+            },
+        )
+        _write_anchor_json(
+            self.anchors,
+            ".relays",
+            "relay-b-to-a.json",
+            {
+                "source_cid": "synth-cycle-b",
+                "spawned_cid": "synth-cycle-a",
+                "operation_id": "op-cyc-2",
+                "created_at": self.now - 300,
+            },
+        )
+        res = rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            now_fn=lambda: self.now,
+            notify_fn=lambda t, b: (True, "sent"),
+        )
+        self.assertEqual(res["counts_by_kind"], {"PAUSED_INTERRUPTED": 2})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -91,6 +91,7 @@ from radar_transcript import (  # noqa: E402
     _ANCHOR_TRUNCATED_SENTINEL,
     _SEC5_COUNT_WORDS,
     _SEC5_HEADING_RE,
+    _has_active_target,
     classify_anchor_section5,
     extract_anchor_section5,
     extract_user_request_body,
@@ -567,51 +568,6 @@ def _build_supersession_edges(
             if dst and dst != src_cid and clean_ts > 0:
                 edges.setdefault(src_cid, []).append((clean_ts, dst))
     return edges
-
-
-def _has_active_target(
-    target_cid: str,
-    active_cids: Set[str],
-    edges: Dict[str, List[Tuple[float, str]]],
-    *,
-    source_cid: str = "",
-) -> bool:
-    """
-    確認目標子對話或其後代中至少存在一個仍在活躍（未封存／未刪除）的會話，同時保留多跳接力鏈保護。
-    若 source_cid 可被 target_cid 回達（形成循環），必須存在無法回達 source_cid 的活躍下游節點才可判定淘汰，避免純循環全滅。
-    """
-    seen: Set[str] = set()
-    stack = [target_cid]
-    while stack:
-        cur = stack.pop()
-        if not cur or cur in seen:
-            continue
-        seen.add(cur)
-        for _, nxt in edges.get(cur, ()):
-            if nxt not in seen:
-                stack.append(nxt)
-    active_reachable = [cid for cid in seen if cid in active_cids]
-    if not active_reachable:
-        return False
-    src = (source_cid or "").strip()
-    if src and src in seen:
-        rev: Dict[str, List[str]] = {}
-        for node in seen:
-            for _, nxt in edges.get(node, ()):
-                if nxt in seen:
-                    rev.setdefault(nxt, []).append(node)
-        can_reach_src: Set[str] = set()
-        r_stack = [src]
-        while r_stack:
-            node = r_stack.pop()
-            if node in can_reach_src:
-                continue
-            can_reach_src.add(node)
-            for prev in rev.get(node, ()):
-                if prev not in can_reach_src:
-                    r_stack.append(prev)
-        return any(cand not in can_reach_src for cand in active_reachable)
-    return True
 
 
 def _best_supersession_target(
