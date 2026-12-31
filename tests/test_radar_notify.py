@@ -1,0 +1,714 @@
+#!/usr/bin/env python3
+"""
+檔案用途：驗證純本機零 RPC 唯讀通知腳本 radar_notify.py 與 launchd plist 範本之偵測、去重、零個資與安全邊界。
+設計邊界：僅使用 Python 3.9+ 標準函式庫與 100% 合成暫存資料（零真實家目錄路徑、零 UUID、零 token、零真實 transcript）。
+"""
+
+from __future__ import annotations
+
+import ast
+from datetime import datetime, timezone
+import io
+import json
+import os
+import plistlib
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+_SCRIPTS_DIR = os.path.join(_REPO_ROOT, "scripts")
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+import radar_notify as rn  # noqa: E402
+from radar_watch import SnapshotStateError  # noqa: E402
+
+
+def _iso_utc(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _write_transcript(
+    brain_dir: str,
+    cid: str,
+    events: list[dict[str, object]],
+    *,
+    mtime: float,
+) -> str:
+    log_dir = os.path.join(brain_dir, cid, ".system_generated", "logs")
+    os.makedirs(log_dir, exist_ok=True)
+    tf = os.path.join(log_dir, "transcript.jsonl")
+    with open(tf, "w", encoding="utf-8") as f:
+        for ev in events:
+            f.write(json.dumps(ev, ensure_ascii=False) + "\n")
+    os.utime(tf, (mtime, mtime))
+    return tf
+
+
+def _write_anchor_json(anchor_dir: str, subdir: str, filename: str, payload: dict[str, object]) -> str:
+    target_dir = os.path.join(anchor_dir, subdir)
+    os.makedirs(target_dir, exist_ok=True)
+    fp = os.path.join(target_dir, filename)
+    with open(fp, "w", encoding="utf-8") as f:
+        json.dump(payload, f)
+    return fp
+
+
+class RadarNotifyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+        self.brain = os.path.join(self.root, "brain")
+        self.anchors = os.path.join(self.root, "anchors")
+        self.state_file = os.path.join(self.anchors, ".radar-notify-state.json")
+        os.makedirs(self.brain, exist_ok=True)
+        os.makedirs(self.anchors, exist_ok=True)
+        self.now = 1_800_000_000.0
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_zero_rpc_and_zero_credential_surface(self) -> None:
+        src_path = os.path.join(_SCRIPTS_DIR, "radar_notify.py")
+        with open(src_path, "r", encoding="utf-8") as f:
+            source = f.read()
+        tree = ast.parse(source, filename=src_path)
+
+        imported_names: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    imported_names.add(alias.name.split(".")[0])
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported_names.add(node.module.split(".")[0])
+                for alias in node.names:
+                    imported_names.add(f"{node.module}.{alias.name}")
+
+        self.assertNotIn("urllib", imported_names)
+        self.assertNotIn("radar_rpc.call_conversation_rpc", imported_names)
+        self.assertNotIn("radar_rpc.validate_loopback_url", imported_names)
+        self.assertNotIn("ANTIGRAVITY_LS_ADDRESS", source)
+        self.assertNotIn('os.getenv("ANTIGRAVITY_CSRF_TOKEN', source)
+
+        # 以 AST 檢查實際註冊的 CLI 參數與執行常數，避免 docstring 說明「絕不執行續跑」誤判
+        cli_flags: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "add_argument":
+                for arg in node.args:
+                    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                        cli_flags.add(arg.value)
+        self.assertNotIn("--resume", cli_flags)
+        self.assertNotIn("resume_paused", imported_names)
+
+    def test_plist_template_is_valid_safe_and_credential_free(self) -> None:
+        plist_path = os.path.join(
+            _REPO_ROOT,
+            "examples",
+            "launchd",
+            "com.sunpochin.agy-session-radar-notify.plist",
+        )
+        with open(plist_path, "rb") as f:
+            raw = f.read()
+        text = raw.decode("utf-8")
+        data = plistlib.loads(raw)
+
+        self.assertEqual(data["StartInterval"], 600)
+        self.assertIs(data["RunAtLoad"], False)
+        self.assertIn("--once", data["ProgramArguments"])
+        self.assertNotIn("--resume", data["ProgramArguments"])
+        self.assertNotIn("EnvironmentVariables", data)
+        self.assertNotIn("ANTIGRAVITY_CSRF_TOKEN", text)
+        self.assertNotIn("/Users/", text)
+        self.assertTrue(any("radar_notify.py" in str(arg) for arg in data["ProgramArguments"]))
+
+    def test_baseline_silent_zero_pii_0600_and_dry_run_no_write(self) -> None:
+        secret_prompt = "SYNTH_SECRET_PROMPT_DO_NOT_LOG_98765"
+        raw_cid = "synth-interrupted-001"
+        _write_transcript(
+            self.brain,
+            raw_cid,
+            [
+                {"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": _iso_utc(self.now - 600), "content": secret_prompt},
+                {"type": "GENERIC", "status": "DONE", "step_index": 5, "content": "tool done"},
+            ],
+            mtime=self.now - 500,
+        )
+        calls: list[tuple[str, str]] = []
+
+        dry = rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            dry_run=True,
+            now_fn=lambda: self.now,
+            notify_fn=lambda t, b: (calls.append((t, b)) or (True, "sent")),
+        )
+        self.assertEqual(dry["event"], "baseline_initialized")
+        self.assertFalse(dry["state_updated"])
+        self.assertFalse(os.path.exists(self.state_file))
+        self.assertEqual(calls, [])
+
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CSRF_TOKEN": "synth-tok", "ANTIGRAVITY_LS_ADDRESS": "http://127.0.0.1:9"}):
+            res = rn.run_once(
+                brain_dir=self.brain,
+                anchor_dir=self.anchors,
+                state_file=self.state_file,
+                now_fn=lambda: self.now,
+                notify_fn=lambda t, b: (calls.append((t, b)) or (True, "sent")),
+            )
+
+        self.assertEqual(res["event"], "baseline_initialized")
+        self.assertTrue(res["state_updated"])
+        self.assertFalse(res["notified"])
+        self.assertEqual(calls, [])
+        self.assertEqual(res["tracked_count"], 1)
+
+        mode = stat.S_IMODE(os.lstat(self.state_file).st_mode)
+        self.assertEqual(mode, 0o600)
+        with open(self.state_file, "r", encoding="utf-8") as f:
+            state_raw = f.read()
+        self.assertNotIn(raw_cid, state_raw)
+        self.assertNotIn(secret_prompt, state_raw)
+        self.assertNotIn(self.root, state_raw)
+        self.assertNotIn(raw_cid, json.dumps(res))
+        self.assertNotIn(secret_prompt, json.dumps(res))
+
+    def test_dedup_recovery_and_new_step_crash_alert(self) -> None:
+        raw_cid = "synth-crash-002"
+        _write_transcript(
+            self.brain,
+            "synth-healthy-001",
+            [
+                {"type": "PLANNER_RESPONSE", "status": "DONE", "step_index": 2, "content": "All done."},
+            ],
+            mtime=self.now - 400,
+        )
+        calls: list[tuple[str, str]] = []
+
+        # 初始化基準（此時只有健康對話，不應寫入空白追蹤列）
+        init_res = rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            now_fn=lambda: self.now,
+            notify_fn=lambda t, b: (calls.append((t, b)) or (True, "sent")),
+        )
+        self.assertEqual(init_res["tracked_count"], 0)
+
+        # 新中斷對話（尚在 min_idle_sec 寬限期內 -> 不應誤報）
+        _write_transcript(
+            self.brain,
+            raw_cid,
+            [{"type": "GENERIC", "status": "RUNNING", "step_index": 10, "content": "working"}],
+            mtime=self.now - 30,
+        )
+        grace_res = rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            now_fn=lambda: self.now,
+            notify_fn=lambda t, b: (calls.append((t, b)) or (True, "sent")),
+        )
+        self.assertEqual(grace_res["new_alert_count"], 0)
+        self.assertEqual(calls, [])
+
+        # 超過寬限期 -> 通知一次
+        _write_transcript(
+            self.brain,
+            raw_cid,
+            [{"type": "GENERIC", "status": "RUNNING", "step_index": 10, "content": "working"}],
+            mtime=self.now - 300,
+        )
+        alert_res = rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            now_fn=lambda: self.now,
+            notify_fn=lambda t, b: (calls.append((t, b)) or (True, "sent")),
+        )
+        self.assertEqual(alert_res["new_alert_count"], 1)
+        self.assertEqual(alert_res["counts_by_kind"], {"PAUSED_INTERRUPTED": 1})
+        self.assertTrue(alert_res["notified"])
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn(raw_cid, calls[0][1])
+
+        # 下一輪同樣停在 step 10 -> 去重，不再通知
+        dup_res = rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            now_fn=lambda: self.now + 600,
+            notify_fn=lambda t, b: (calls.append((t, b)) or (True, "sent")),
+        )
+        self.assertEqual(dup_res["new_alert_count"], 0)
+        self.assertEqual(len(calls), 1)
+
+        # 復原為 PLANNER_RESPONSE:DONE -> 清除 state_key
+        _write_transcript(
+            self.brain,
+            raw_cid,
+            [{"type": "PLANNER_RESPONSE", "status": "DONE", "step_index": 11, "content": "recovered"}],
+            mtime=self.now - 200,
+        )
+        rec_res = rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            now_fn=lambda: self.now + 700,
+            notify_fn=lambda t, b: (calls.append((t, b)) or (True, "sent")),
+        )
+        self.assertEqual(rec_res["new_alert_count"], 0)
+        self.assertEqual(rec_res["tracked_count"], 0)
+
+        # 後來在 step 20 再次中斷 -> 重新通知
+        _write_transcript(
+            self.brain,
+            raw_cid,
+            [{"type": "GENERIC", "status": "CANCELED", "step_index": 20, "content": ""}],
+            mtime=self.now + 500,
+        )
+        second_res = rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            now_fn=lambda: self.now + 800,
+            notify_fn=lambda t, b: (calls.append((t, b)) or (True, "sent")),
+        )
+        self.assertEqual(second_res["new_alert_count"], 1)
+        self.assertEqual(len(calls), 2)
+
+    def test_server_restart_filtering_and_recovery_preserves_restart_key(self) -> None:
+        calls: list[tuple[str, str]] = []
+        rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            now_fn=lambda: self.now,
+            notify_fn=lambda t, b: (calls.append((t, b)) or (True, "sent")),
+        )
+
+        # 模型與工具回覆引用片語不應誤報
+        _write_transcript(
+            self.brain,
+            "synth-quote-001",
+            [
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "source": "MODEL",
+                    "status": "DONE",
+                    "step_index": 3,
+                    "created_at": _iso_utc(self.now - 10),
+                    "content": "We saw stopped due to server restart in logs.",
+                },
+            ],
+            mtime=self.now - 10,
+        )
+        quote_res = rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            now_fn=lambda: self.now,
+            notify_fn=lambda t, b: (calls.append((t, b)) or (True, "sent")),
+        )
+        self.assertEqual(quote_res["new_alert_count"], 0)
+
+        # 真正的 SYSTEM_MESSAGE 重啟通知即使剛寫入（< min_idle_sec）也應立即提醒，且不與同輪中斷重複計次
+        _write_transcript(
+            self.brain,
+            "synth-restart-001",
+            [
+                {
+                    "type": "SYSTEM_MESSAGE",
+                    "source": "SYSTEM",
+                    "status": "DONE",
+                    "step_index": 8,
+                    "created_at": _iso_utc(self.now - 5),
+                    "content": "[Message] sender=system content=[Notice] All your background tasks have been stopped due to server restart.",
+                },
+            ],
+            mtime=self.now - 300,
+        )
+        r1 = rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            now_fn=lambda: self.now,
+            notify_fn=lambda t, b: (calls.append((t, b)) or (True, "sent")),
+        )
+        self.assertEqual(r1["new_alert_count"], 1)
+        self.assertEqual(r1["counts_by_kind"], {"SERVER_RESTART": 1})
+        self.assertTrue(r1["alerts"][0]["active"])
+
+        # 對話後續復原為 PLANNER_RESPONSE:DONE，仍須保留 restart_key 以免同筆重啟再洗版
+        _write_transcript(
+            self.brain,
+            "synth-restart-001",
+            [
+                {
+                    "type": "SYSTEM_MESSAGE",
+                    "source": "SYSTEM",
+                    "status": "DONE",
+                    "step_index": 8,
+                    "created_at": _iso_utc(self.now - 5),
+                    "content": "[Message] sender=system content=[Notice] All your subagents and background tasks have been stopped due to server restart.",
+                },
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "step_index": 9,
+                    "created_at": _iso_utc(self.now + 10),
+                    "content": "Resumed cleanly.",
+                },
+            ],
+            mtime=self.now + 10,
+        )
+        r2 = rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            now_fn=lambda: self.now + 300,
+            notify_fn=lambda t, b: (calls.append((t, b)) or (True, "sent")),
+        )
+        self.assertEqual(r2["new_alert_count"], 0)
+        self.assertEqual(r2["tracked_count"], 1)
+
+        # 同一對話發生第二次重啟（新 step_index / created_at）-> 重新提醒
+        _write_transcript(
+            self.brain,
+            "synth-restart-001",
+            [
+                {
+                    "type": "SYSTEM_MESSAGE",
+                    "source": "SYSTEM",
+                    "status": "DONE",
+                    "step_index": 8,
+                    "created_at": _iso_utc(self.now - 5),
+                    "content": "[Notice] stopped due to server restart.",
+                },
+                {
+                    "type": "SYSTEM_MESSAGE",
+                    "source": "SYSTEM",
+                    "status": "DONE",
+                    "step_index": 15,
+                    "created_at": _iso_utc(self.now + 400),
+                    "content": "[Notice] All your background tasks have been stopped due to server restart.",
+                },
+            ],
+            mtime=self.now + 400,
+        )
+        r3 = rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            now_fn=lambda: self.now + 405,
+            notify_fn=lambda t, b: (calls.append((t, b)) or (True, "sent")),
+        )
+        self.assertEqual(r3["new_alert_count"], 1)
+        self.assertEqual(r3["counts_by_kind"], {"SERVER_RESTART": 1})
+
+    def test_pending_relay_orphan_suppression_superseded_and_reactivation(self) -> None:
+        calls: list[tuple[str, str]] = []
+        rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            now_fn=lambda: self.now,
+            notify_fn=lambda t, b: (calls.append((t, b)) or (True, "sent")),
+        )
+
+        # 已交棒父對話（未重新發言）-> 不誤報中斷；同時替子對話建立已完成紀錄，避免測試把未啟動子對話混入斷言
+        _write_transcript(
+            self.brain,
+            "synth-child-active",
+            [{"type": "PLANNER_RESPONSE", "status": "DONE", "step_index": 1, "content": "child ok"}],
+            mtime=self.now - 650,
+        )
+        _write_transcript(
+            self.brain,
+            "synth-child-old",
+            [{"type": "PLANNER_RESPONSE", "status": "DONE", "step_index": 1, "content": "old child ok"}],
+            mtime=self.now - 550,
+        )
+        _write_transcript(
+            self.brain,
+            "synth-parent-superseded",
+            [
+                {"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": _iso_utc(self.now - 900), "content": "start"},
+                {"type": "GENERIC", "status": "DONE", "step_index": 4, "content": "relay"},
+            ],
+            mtime=self.now - 800,
+        )
+        _write_anchor_json(
+            self.anchors,
+            ".relays",
+            "relay-superseded.json",
+            {
+                "source_cid": "synth-parent-superseded",
+                "spawned_cid": "synth-child-active",
+                "operation_id": "op-done-1",
+                "created_at": self.now - 700,
+            },
+        )
+        # 同 operation_id 的孤兒交易檔 -> 不應誤報 PAUSED_PENDING_RELAY
+        _write_anchor_json(
+            self.anchors,
+            ".operations",
+            "cid-orphan.json",
+            {
+                "source_cid": "synth-parent-superseded",
+                "operation_id": "op-done-1",
+                "phase": "writing",
+                "updated_at": self.now - 700,
+            },
+        )
+        # 尚未交棒的真卡死交易（超過 min_idle_sec）-> 應提醒 PAUSED_PENDING_RELAY
+        _write_anchor_json(
+            self.anchors,
+            ".operations",
+            "cid-stuck.json",
+            {
+                "source_cid": "synth-stuck-op",
+                "operation_id": "op-stuck-9",
+                "phase": "prepared",
+                "updated_at": self.now - 400,
+            },
+        )
+        # 已交棒但使用者後來重新發言的父對話 -> 解除抑制，若停住要提醒
+        _write_transcript(
+            self.brain,
+            "synth-parent-reactivated",
+            [
+                {"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": _iso_utc(self.now - 300), "content": "follow up"},
+                {"type": "GENERIC", "status": "ERROR", "step_index": 7, "content": "boom"},
+            ],
+            mtime=self.now - 250,
+        )
+        _write_anchor_json(
+            self.anchors,
+            ".relays",
+            "relay-reactivated.json",
+            {
+                "source_cid": "synth-parent-reactivated",
+                "spawned_cid": "synth-child-old",
+                "operation_id": "op-old-2",
+                "created_at": self.now - 600,
+            },
+        )
+
+        res = rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            now_fn=lambda: self.now,
+            notify_fn=lambda t, b: (calls.append((t, b)) or (True, "sent")),
+        )
+        self.assertEqual(
+            res["counts_by_kind"],
+            {"PAUSED_PENDING_RELAY": 1, "PAUSED_INTERRUPTED": 1},
+        )
+        with open(self.state_file, encoding="utf-8") as sf:
+            self.assertNotIn("op-stuck-9", sf.read())
+
+    def test_unstarted_skips_parked_idle_eof_gate_and_truncated_files(self) -> None:
+        calls: list[tuple[str, str]] = []
+        rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            now_fn=lambda: self.now,
+            notify_fn=lambda t, b: (calls.append((t, b)) or (True, "sent")),
+        )
+
+        # 刻意停放在 BLOCKED_GATE 的 idle 交接續集（Tier-2 EOF 契約）-> 不應誤報 PAUSED_UNSTARTED
+        anchor_file = os.path.join(self.anchors, "note-parked.md")
+        with open(anchor_file, "w", encoding="utf-8") as f:
+            f.write(
+                "## 5. Next\n"
+                "Waiting for manual approval.\n"
+                '<!-- radar-state:{"v":1,"state":"BLOCKED_GATE","reason":"manual_gate","gate":"release"} -->\n'
+            )
+        _write_anchor_json(
+            self.anchors,
+            ".relays",
+            "relay-parked.json",
+            {
+                "source_cid": "synth-src-1",
+                "spawned_cid": "synth-parked-idle",
+                "operation_id": "op-parked",
+                "snapshot_path": anchor_file,
+                "created_at": self.now - 500,
+            },
+        )
+        _write_transcript(
+            self.brain,
+            "synth-parked-idle",
+            [{"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": _iso_utc(self.now - 500), "content": "handoff"}],
+            mtime=self.now - 500,
+        )
+
+        # 巨大檔案（超出 tail_bytes 視窗）即使尾端沒有 PLANNER_RESPONSE，也不能誤判為未啟動
+        big_cid = "synth-big-001"
+        big_events = [
+            {"type": "PLANNER_RESPONSE", "status": "DONE", "step_index": 1, "content": "x" * 6000},
+            {"type": "PLANNER_RESPONSE", "status": "DONE", "step_index": 2, "content": "done " + ("y" * 6000)},
+        ]
+        _write_transcript(self.brain, big_cid, big_events, mtime=self.now - 500)
+
+        # 真正未啟動的新對話（完整讀取、0 個 PLANNER_RESPONSE、已逾寬限期）-> 應通知
+        _write_transcript(
+            self.brain,
+            "synth-unstarted-real",
+            [{"type": "USER_INPUT", "source": "USER_EXPLICIT", "step_index": 0, "created_at": _iso_utc(self.now - 400), "content": "hello"}],
+            mtime=self.now - 400,
+        )
+
+        res = rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            tail_bytes=4096,
+            now_fn=lambda: self.now,
+            notify_fn=lambda t, b: (calls.append((t, b)) or (True, "sent")),
+        )
+        self.assertEqual(res["counts_by_kind"], {"PAUSED_UNSTARTED": 1})
+
+    def test_symlink_state_corrupt_recovery_and_failed_notify_retries(self) -> None:
+        # symlink 狀態檔須 fail-closed
+        target = os.path.join(self.root, "real-target.json")
+        with open(target, "w", encoding="utf-8") as f:
+            f.write("{}")
+        sym_state = os.path.join(self.anchors, "sym-state.json")
+        os.symlink(target, sym_state)
+        with self.assertRaises(SnapshotStateError):
+            rn.run_once(brain_dir=self.brain, anchor_dir=self.anchors, state_file=sym_state, now_fn=lambda: self.now)
+
+        # 損毀 JSON 狀態檔須自我修復且重新建立基準（不發通知風暴）
+        with open(self.state_file, "w", encoding="utf-8") as f:
+            f.write("{corrupt")
+        _write_transcript(
+            self.brain,
+            "synth-after-corrupt",
+            [{"type": "GENERIC", "status": "DONE", "step_index": 3, "content": "tool"}],
+            mtime=self.now - 400,
+        )
+        calls: list[tuple[str, str]] = []
+        rec = rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            now_fn=lambda: self.now,
+            notify_fn=lambda t, b: (calls.append((t, b)) or (True, "sent")),
+        )
+        self.assertTrue(rec.get("corrupt_recovered"))
+        self.assertEqual(rec["event"], "baseline_initialized")
+        self.assertEqual(calls, [])
+
+        # 新事件若 osascript 失敗，不推進去重狀態，下一輪重試成功
+        _write_transcript(
+            self.brain,
+            "synth-retry-notify",
+            [{"type": "GENERIC", "status": "ERROR", "step_index": 4, "content": "err"}],
+            mtime=self.now - 300,
+        )
+        fail_res = rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            now_fn=lambda: self.now + 100,
+            notify_fn=lambda t, b: (False, "failed"),
+        )
+        self.assertFalse(fail_res["notified"])
+        self.assertFalse(fail_res["state_updated"])
+        self.assertEqual(fail_res["notify_status"], "failed")
+
+        ok_res = rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            now_fn=lambda: self.now + 700,
+            notify_fn=lambda t, b: (True, "sent"),
+        )
+        self.assertTrue(ok_res["notified"])
+        self.assertTrue(ok_res["state_updated"])
+
+    def test_symlink_transcript_skipped_and_osascript_uses_argv(self) -> None:
+        outside = os.path.join(self.root, "outside.jsonl")
+        with open(outside, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "GENERIC", "status": "ERROR", "step_index": 1, "content": "x"}) + "\n")
+        sym_log_dir = os.path.join(self.brain, "synth-symlink-conv", ".system_generated", "logs")
+        os.makedirs(sym_log_dir, exist_ok=True)
+        os.symlink(outside, os.path.join(sym_log_dir, "transcript.jsonl"))
+
+        res = rn.run_once(
+            brain_dir=self.brain,
+            anchor_dir=self.anchors,
+            state_file=self.state_file,
+            now_fn=lambda: self.now,
+            notify_fn=lambda t, b: (True, "sent"),
+        )
+        self.assertEqual(res["scanned_active_count"], 0)
+
+        fake_proc = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+        with mock.patch.object(rn.shutil, "which", return_value="/usr/bin/osascript"), mock.patch.object(
+            rn.subprocess, "run", return_value=fake_proc
+        ) as run_mock:
+            ok, status = rn.send_macos_notification('Title "quoted"', 'Body with "quote" & $(id)')
+        self.assertTrue(ok)
+        self.assertEqual(status, "sent")
+        cmd = run_mock.call_args.args[0]
+        self.assertIn("on run argv", cmd)
+        self.assertIn("--", cmd)
+        self.assertEqual(cmd[-2:], ['Body with "quote" & $(id)', 'Title "quoted"'])
+        self.assertFalse(run_mock.call_args.kwargs.get("shell", False))
+
+        with mock.patch.object(rn.shutil, "which", return_value=None), mock.patch.object(
+            rn.os.path, "isfile", return_value=False
+        ):
+            ok_unavail, status_unavail = rn.send_macos_notification("T", "B")
+        self.assertFalse(ok_unavail)
+        self.assertEqual(status_unavail, "unavailable")
+
+    def test_cli_validation_and_whitespace_env_guard(self) -> None:
+        buf = io.StringIO()
+        with mock.patch.object(sys, "stdout", buf):
+            rc = rn.main(["--once", "--json", "--max-age-hours", "-inf", "--brain-dir", self.brain, "--anchor-dir", self.anchors, "--state-file", self.state_file])
+        self.assertEqual(rc, 2)
+        parsed = json.loads(buf.getvalue())
+        self.assertEqual(parsed["error_code"], "INVALID_ARGS")
+
+        buf2 = io.StringIO()
+        with mock.patch.dict(os.environ, {rn.NOTIFY_STATE_ENV_VAR: "   "}), mock.patch.object(sys, "stdout", buf2):
+            rc2 = rn.main(["--once", "--json", "--brain-dir", self.brain, "--anchor-dir", self.anchors])
+        self.assertEqual(rc2, 1)
+        self.assertEqual(json.loads(buf2.getvalue())["error_code"], "STATE_FILE_ERROR")
+
+    def test_prune_entries_enforces_retention_and_entry_cap(self) -> None:
+        old_key = rn._hash_token("old-synth", 24)
+        entries = {old_key: {"state_key": "x", "restart_key": "", "pending_op_key": "", "mtime": self.now - rn.RETENTION_SECONDS - 10}}
+        for idx in range(rn.MAX_STATE_ENTRIES + 5):
+            entries[rn._hash_token(f"recent-{idx}", 24)] = {
+                "state_key": "s",
+                "restart_key": "",
+                "pending_op_key": "",
+                "mtime": self.now - idx,
+            }
+        pruned = rn._prune_entries(entries, self.now)
+        self.assertNotIn(old_key, pruned)
+        self.assertEqual(len(pruned), rn.MAX_STATE_ENTRIES)
+
+    def test_osascript_nonzero_exit_returns_failed(self) -> None:
+        failed_proc = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="err")
+        with mock.patch.object(rn.shutil, "which", return_value="/usr/bin/osascript"), mock.patch.object(
+            rn.subprocess, "run", return_value=failed_proc
+        ):
+            ok, status = rn.send_macos_notification("Title", "Body")
+        self.assertFalse(ok)
+        self.assertEqual(status, "failed")
+
+
+if __name__ == "__main__":
+    unittest.main()
