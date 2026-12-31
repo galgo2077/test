@@ -1358,21 +1358,79 @@ class RadarNotifyTests(unittest.TestCase):
         )
         self.assertEqual(r_new_op_repeat["new_alert_count"], 0)
 
-        # 回歸 Option B P1：異常未來時間戳不得污染保留期或 evicted_through_epoch
+        # 回歸 Option B P1：異常未來時間戳不得污染保留期、項目 mtime 或 evicted_through_epoch，且 run_once 須主動修復磁碟上的未來水位線
         future_entries = dict(full_entries)
-        future_entries[rn._hash_token("future-poison", 24)] = {
+        future_key = rn._hash_token("future-poison", 24)
+        future_entries[future_key] = {
             "state_key": "PAUSED_INTERRUPTED:future",
             "restart_key": "",
             "pending_op_key": "",
             "mtime": self.now + 10 * 86400.0,
         }
-        _, clamped_wm = rn._prune_entries_with_watermark(
+        pruned_future, clamped_wm = rn._prune_entries_with_watermark(
             future_entries,
             self.now,
             max_bytes=rn.MAX_STATE_BYTES,
             prev_evicted_through_epoch=self.now + 5 * 86400.0,
         )
-        self.assertLessEqual(clamped_wm, self.now + rn.FUTURE_SKEW_GRACE_SEC)
+        self.assertLessEqual(clamped_wm, self.now)
+        self.assertLessEqual(pruned_future[future_key]["mtime"], self.now + rn.FUTURE_SKEW_GRACE_SEC)
+
+        # 直接寫入未來水位線並執行 run_once，驗證不壓制真實中斷且寫回鉗制後的水位線
+        heal_state_file = os.path.join(self.root, "heal-state.json")
+        with open(heal_state_file, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "version": rn.NOTIFY_SCHEMA_VERSION,
+                    "updated_epoch": self.now,
+                    "baseline_initialized": True,
+                    "evicted_through_epoch": self.now + 5 * 86400.0,
+                    "notified_events": {},
+                },
+                f,
+            )
+        os.chmod(heal_state_file, 0o600)
+        heal_res = rn.run_once(
+            brain_dir=os.path.join(self.root, "empty-brain"),
+            anchor_dir=os.path.join(self.root, "empty-anc"),
+            state_file=heal_state_file,
+            now_fn=lambda: self.now,
+            notify_fn=lambda t, b: (True, "sent"),
+        )
+        self.assertTrue(heal_res["state_updated"])
+        healed = rn.load_notify_state(state_file=heal_state_file)
+        self.assertLessEqual(healed.evicted_through_epoch, self.now)
+
+        # 回歸 Option B P1：亞毫秒 APFS 時間戳（如 .1234）須統一量化，避免水位線四捨五入向下造成無限重報
+        subms_mtime = self.now - 500 + 0.1234
+        subms_state_file = os.path.join(self.root, "subms-state.json")
+        with open(subms_state_file, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "version": rn.NOTIFY_SCHEMA_VERSION,
+                    "updated_epoch": self.now,
+                    "baseline_initialized": True,
+                    "evicted_through_epoch": round(subms_mtime, 3),
+                    "notified_events": {},
+                },
+                f,
+            )
+        os.chmod(subms_state_file, 0o600)
+        subms_brain = os.path.join(self.root, "subms-brain")
+        _write_transcript(
+            subms_brain,
+            "synth-subms-evicted",
+            [{"type": "GENERIC", "status": "ERROR", "step_index": 1, "content": "err"}],
+            mtime=subms_mtime,
+        )
+        subms_res = rn.run_once(
+            brain_dir=subms_brain,
+            anchor_dir=os.path.join(self.root, "empty-anc"),
+            state_file=subms_state_file,
+            now_fn=lambda: self.now,
+            notify_fn=lambda t, b: (True, "sent"),
+        )
+        self.assertEqual(subms_res["new_alert_count"], 0)
 
     def test_concurrent_run_once_serializes_delivery_and_dry_run_skips_lockfile(self) -> None:
         """回歸 CodeRabbit：並發執行 run_once 時須由排他鎖序列化避免重複通知；--dry-run 不得建立鎖檔。"""

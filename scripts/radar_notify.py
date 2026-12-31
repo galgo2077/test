@@ -200,24 +200,32 @@ def _prune_entries_with_watermark(
     """依保存期限、筆數上限與序列化位元組預算修剪舊紀錄，並以水位線防止容量淘汰後重複提醒。"""
     eff_retention = max(RETENTION_SECONDS, _sanitize_epoch(retention_sec))
     cutoff = max(0.0, now_epoch - eff_retention)
-    max_valid_epoch = _sanitize_epoch(now_epoch + FUTURE_SKEW_GRACE_SEC)
-    base_watermark = min(_sanitize_epoch(prev_evicted_through_epoch), max_valid_epoch)
-    kept = [
-        (k, v)
-        for k, v in entries.items()
-        if isinstance(k, str)
-        and len(k) == 24
-        and all(ch in "0123456789abcdef" for ch in k)
-        and _sanitize_epoch(v.get("mtime", 0.0)) >= cutoff
-    ]
+    # 項目時間戳允許 FUTURE_SKEW_GRACE_SEC 容忍值，但水位線嚴格鉗制於 now_epoch 以防壓制當下真實警報
+    max_entry_epoch = _sanitize_epoch(now_epoch + FUTURE_SKEW_GRACE_SEC)
+    max_watermark_epoch = _sanitize_epoch(now_epoch)
+    base_watermark = min(_sanitize_epoch(prev_evicted_through_epoch), max_watermark_epoch)
+    kept: List[Tuple[str, Dict[str, Any]]] = []
+    for k, v in entries.items():
+        if not (
+            isinstance(k, str)
+            and len(k) == 24
+            and all(ch in "0123456789abcdef" for ch in k)
+        ):
+            continue
+        clamped_mtime = min(_sanitize_epoch(v.get("mtime", 0.0)), max_entry_epoch)
+        if clamped_mtime < cutoff:
+            continue
+        if clamped_mtime != v.get("mtime"):
+            v = dict(v)
+            v["mtime"] = clamped_mtime
+        kept.append((k, v))
     kept.sort(key=lambda pair: (-_sanitize_epoch(pair[1].get("mtime", 0.0)), pair[0]))
 
     def _watermark_for(keep_count: int) -> float:
         if keep_count >= len(kept):
             return base_watermark
         dropped_max = max(_sanitize_epoch(v.get("mtime", 0.0)) for _, v in kept[keep_count:])
-        # 鉗制水位線上界至 now_epoch + FUTURE_SKEW_GRACE_SEC，避免異常未來時間戳永久靜音所有後續警報
-        return max(base_watermark, min(dropped_max, max_valid_epoch))
+        return max(base_watermark, min(dropped_max, max_watermark_epoch))
 
     hi = min(len(kept), MAX_STATE_ENTRIES)
     full_wm = _watermark_for(hi)
@@ -665,6 +673,7 @@ def scan_local_events(
             incoming_relay = anchor_store.incoming_by_spawned.get(cid)
             incoming_rel_ts = 0.0
             state_ts = tail.mtime
+            relay_idle_ok = True
             # 若已有確認的 active restart，即使尚未逾越 min_idle_sec 也先記錄當下 state_key，避免逾寬限期後對同一事件重複通知
             if idle_sec >= min_idle_sec or restart_active:
                 has_unstarted_transcript = (
@@ -708,11 +717,11 @@ def scan_local_events(
                     pending_op_key = f"{_hash_token(op_id, 16)}:{phase}"
                     pending_op_ts = op_ts
 
-            # 納入各訊號時間戳並鉗制於 max_valid_epoch 內，避免較新外部 op 被舊 transcript 水位線誤壓制，同時防止未來時間戳污染保留期
-            safe_tail_mtime = min(tail.mtime, max_valid_epoch)
-            safe_state_mtime = min(state_ts, max_valid_epoch)
-            safe_restart_mtime = min(restart_ts if restart_ts > 0.0 else tail.mtime, max_valid_epoch)
-            safe_op_mtime = min(pending_op_ts if pending_op_ts > 0.0 else tail.mtime, max_valid_epoch)
+            # 統一以 _sanitize_epoch 量化（對齊落盤與水位線精度，消除 APFS 亞毫秒捨入造成的無限重報）並鉗制於 max_valid_epoch
+            safe_tail_mtime = _sanitize_epoch(min(tail.mtime, max_valid_epoch))
+            safe_state_mtime = _sanitize_epoch(min(state_ts, max_valid_epoch))
+            safe_restart_mtime = _sanitize_epoch(min(restart_ts if restart_ts > 0.0 else tail.mtime, max_valid_epoch))
+            safe_op_mtime = _sanitize_epoch(min(pending_op_ts if pending_op_ts > 0.0 else tail.mtime, max_valid_epoch))
             event_mtime = max(safe_tail_mtime, safe_state_mtime, safe_restart_mtime, safe_op_mtime)
             events[cid_hash] = DetectedSessionEvent(
                 cid_hash=cid_hash,
@@ -721,7 +730,7 @@ def scan_local_events(
                 restart_key=restart_key,
                 restart_active=restart_active,
                 pending_op_key=pending_op_key,
-                idle_elapsed=(idle_sec >= min_idle_sec),
+                idle_elapsed=(idle_sec >= min_idle_sec and relay_idle_ok),
                 mtime=event_mtime,
                 state_mtime=safe_state_mtime,
                 restart_mtime=safe_restart_mtime,
@@ -746,6 +755,7 @@ def scan_local_events(
         op_ts = _finite_epoch(op.get("updated_at") or op.get("created_at"))
         if op_ts <= 0.0 or not (min_idle_sec <= now_epoch - op_ts <= max_age_sec):
             continue
+        safe_op_ts = _sanitize_epoch(op_ts)
         cid_hash = _hash_token(src, length=24)
         pending_op_key = f"{_hash_token(str(op.get('operation_id') or ''), 16)}:{str(op.get('phase') or '')}"
         prev = events.get(cid_hash)
@@ -756,7 +766,10 @@ def scan_local_events(
             restart_key=prev.restart_key if prev else "",
             restart_active=prev.restart_active if prev else False,
             pending_op_key=pending_op_key,
-            mtime=max(prev.mtime if prev else 0.0, op_ts),
+            mtime=max(prev.mtime if prev else 0.0, safe_op_ts),
+            state_mtime=prev.state_mtime if prev else 0.0,
+            restart_mtime=prev.restart_mtime if prev else 0.0,
+            pending_op_mtime=safe_op_ts,
         )
 
     for dst, relay in sorted(anchor_store.incoming_by_spawned.items()):
@@ -778,6 +791,7 @@ def scan_local_events(
             continue
         if _is_parked_idle_anchor(relay):
             continue
+        safe_rel_ts = _sanitize_epoch(rel_ts)
         cid_hash = _hash_token(dst, length=24)
         prev = events.get(cid_hash)
         if prev and prev.state_key:
@@ -790,7 +804,10 @@ def scan_local_events(
             restart_key=prev.restart_key if prev else "",
             restart_active=prev.restart_active if prev else False,
             pending_op_key=prev.pending_op_key if prev else "",
-            mtime=max(prev.mtime if prev else 0.0, rel_ts),
+            mtime=max(prev.mtime if prev else 0.0, safe_rel_ts),
+            state_mtime=safe_rel_ts,
+            restart_mtime=prev.restart_mtime if prev else 0.0,
+            pending_op_mtime=prev.pending_op_mtime if prev else 0.0,
         )
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -809,14 +826,19 @@ def _compute_diff_and_next_state(
     new_alerts: List[Dict[str, Any]] = []
     state_changed = False
 
+    max_entry_epoch = _sanitize_epoch(now_epoch + FUTURE_SKEW_GRACE_SEC)
+    max_watermark_epoch = _sanitize_epoch(now_epoch)
+    prev_watermark = _sanitize_epoch(prev_state.evicted_through_epoch)
+    clamped_prev_wm = min(prev_watermark, max_watermark_epoch)
+
     for cid_hash in sorted(current_events.keys()):
         ev = current_events[cid_hash]
         wm = (
-            prev_state.evicted_through_epoch
+            clamped_prev_wm
             if (
                 prev_state.baseline_initialized
                 and cid_hash not in prev_state.entries
-                and prev_state.evicted_through_epoch > 0.0
+                and clamped_prev_wm > 0.0
             )
             else 0.0
         )
@@ -888,7 +910,7 @@ def _compute_diff_and_next_state(
             "state_key": effective_state_key,
             "restart_key": preserved_restart_key,
             "pending_op_key": ev.pending_op_key,
-            "mtime": _sanitize_epoch(max(ev.mtime, _sanitize_epoch(prev.get("mtime", 0.0)))),
+            "mtime": min(_sanitize_epoch(max(ev.mtime, _sanitize_epoch(prev.get("mtime", 0.0)))), max_entry_epoch),
         }
         if updated_entry != prev:
             state_changed = True
@@ -901,10 +923,7 @@ def _compute_diff_and_next_state(
         baseline_initialized=True,
         prev_evicted_through_epoch=prev_state.evicted_through_epoch,
     )
-    if (
-        set(pruned_entries.keys()) != set(prev_state.entries.keys())
-        or eff_watermark > prev_state.evicted_through_epoch
-    ):
+    if pruned_entries != prev_state.entries or eff_watermark != prev_watermark:
         state_changed = True
     return new_alerts, pruned_entries, state_changed, eff_watermark
 
